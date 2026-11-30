@@ -44,7 +44,7 @@ class Repo(unittest.TestCase):
 
     def test_root_matches_the_reel(self):
         root = sorted(d for d in os.listdir(ROOT) if not d.startswith(".git") and d not in IGNORED_ROOT)
-        self.assertEqual(root, sorted([".antigravity-plugin", "AGENTS.md", "CHANGELOG.md", "LICENSE",
+        self.assertEqual(root, sorted([".antigravity-plugin", ".claude-plugin", "AGENTS.md", "CHANGELOG.md", "LICENSE",
                                        "README.en.md", "README.md", "check.bat", "install.py", "skills", "tests"]))
 
     def test_frontmatter_name_and_description(self):
@@ -74,6 +74,20 @@ class Repo(unittest.TestCase):
         self.assertEqual(plugin["author"]["name"], "Dhkysf")
         self.assertEqual(plugin["homepage"], "https://github.com/Dhkysf/Trader-Skill-ID")
         self.assertEqual(len(plugin["suggestedPrompts"]), 3)
+
+    def test_claude_plugin_manifests(self):
+        with open(os.path.join(ROOT, ".claude-plugin", "plugin.json"), encoding="utf-8") as fh:
+            plugin = json.load(fh)
+        with open(os.path.join(ROOT, ".claude-plugin", "marketplace.json"), encoding="utf-8") as fh:
+            mkt = json.load(fh)
+        self.assertEqual(plugin["name"], "trader-skill-id")
+        self.assertEqual(plugin["version"], "0.2.0")
+        self.assertEqual(plugin["skills"], "./skills")
+        self.assertEqual(mkt["name"], "trader-skill-id")
+        self.assertEqual(len(mkt["plugins"]), 1)
+        self.assertEqual(mkt["plugins"][0]["name"], "trader-skill-id")
+        self.assertEqual(mkt["plugins"][0]["source"], "./")
+        self.assertEqual(mkt["plugins"][0]["version"], "0.2.0")
 
     def test_readme_carries_the_reel_copy(self):
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as fh:
