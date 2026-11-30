@@ -696,6 +696,8 @@ def _eval_range(res, bars, pending, local, open_dt, close_dt, before, cutoff,
         res["trigger"] = {"time": ampm(trig["end"]), "close_time": hm(trig["end"]), "bar_start": hm(trig["et"]),
                           "bar_index": trig["slot"], "price": r2(trig["c"], pdec), "close": trig["c"],
                           "volume": trig["v"], "volume_x": r2(vx), "pct_over": r2(pct_over)}
+        if is_fx and pip:
+            res["trigger"]["pips_over"] = round(((lvl - trig["c"]) if is_short else (trig["c"] - lvl)) / pip, 1)
         if dt and utc_of(dt) < market.local_to_utc(prof, trig["end"]):
             res["data_note"] = ("Yahoo's last trade is %s, before this bar closed: its close can still move a tick or two"
                                 % market.to_local(prof, utc_of(dt)).strftime("%H:%M:%S"))
@@ -816,10 +818,12 @@ def describe(res):
         lvl_w = (("the range low" if is_short else "the range high") if res["setup"] == "orb"
                  else ("the base low" if is_short else "the base high") if res["setup"] == "range"
                  else "the level")
-        out.append("%s %s at %s: the %s bar (bar %d%s) closed %s %s %s (%+.2f%%%s)." % (
+        dist_s = ("%.1f pips beyond %s" % (t["pips_over"], lvl_w)) if (res["setup"] == "range" and market.is_fx(p) and t.get("pips_over") is not None) else (
+            "%s %s %s (%+.2f%%)" % (dir_w, lvl_w, _px(res["level"], p, symbol=res["symbol"]), t["pct_over"]))
+        out.append("%s %s at %s: the %s bar (bar %d%s) closed %s%s." % (
             "STALE" if res["status"] == "stale" else "TRIGGERED",
             t["time"], _px(t["price"], p, symbol=res["symbol"]), short(datetime.datetime.strptime(t["bar_start"], "%H:%M")),
-            t["bar_index"], delay_note, dir_w, lvl_w, _px(res["level"], p, symbol=res["symbol"]), t["pct_over"],
+            t["bar_index"], delay_note, dist_s,
             (", %.2fx the range's volume" % t["volume_x"]) if res.get("min_volume_x") and t.get("volume_x") else ""))
         step = INTERVALS[res["interval"]] // 60
         if res["status"] == "stale":
@@ -835,9 +839,10 @@ def describe(res):
             out.append("Nothing was placed.")
         else:
             out.append("This is the moment to get in, if you take the trade. Nothing was placed.")
-        act_w = "enter" if (market.is_fx(p) or res.get("side") == "sell") else "buy"
-        out.append("Next: set the stop and target BEFORE you %s: /trader-exit "
-                   "(exit.py plan --from trader/entry.json)." % act_w)
+        if res["status"] != "stale":
+            act_w = "enter" if (market.is_fx(p) or res.get("side") == "sell") else "buy"
+            out.append("Next: set the stop and target BEFORE you %s: /trader-exit "
+                       "(exit.py plan --from trader/entry.json)." % act_w)
     else:
         out.append("%s  %s." % (label, res["reason"]))
         f = res.get("forming")

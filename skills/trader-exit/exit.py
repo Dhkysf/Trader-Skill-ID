@@ -647,6 +647,9 @@ def gather(a, p=None, cfg=None):
                     raise PlanError("%s is a %s: v2 plans longs only" % (path, doc.get("side")))
                 raise PlanError('%s is a %s: short selling is off in config (set "allow_short": true).' % (path, doc.get("side")))
             side = "sell"
+        if doc.get("status") == "stale" and a.entry is None:
+            raise PlanError("this trigger is %d min old; run /trader-entry again or give --entry yourself"
+                            % int(doc.get("minutes_since") or 0))
         if doc.get("status") != "triggered" and a.entry is None:
             raise PlanError("%s says %s is %s, not triggered: plan once it triggers, or give --entry PRICE to plan ahead"
                             % (path, doc.get("symbol"), doc.get("status") or "unknown"))

@@ -800,17 +800,23 @@ def range_hit(bars, n_bars, min_range, max_range, p=None, symbol=None, allow_sho
             continue
         closes_at = b["start"] + step
         if b["c"] > bh:
-            return {"side": "buy", "price": round(b["c"], dec), "at": clock_label(closes_at),
-                    "bar_start": b["start"].strftime("%H:%M"), "bar_index": k,
-                    "base_high": round(bh, dec), "base_low": round(bl, dec),
-                    "base_bars": n_bars, "base_height": round(height, 2),
-                    "pct_over": round((b["c"] / bh - 1) * 100, 2), "_t": closes_at}
+            hit = {"side": "buy", "price": round(b["c"], dec), "at": clock_label(closes_at),
+                   "bar_start": b["start"].strftime("%H:%M"), "bar_index": k,
+                   "base_high": round(bh, dec), "base_low": round(bl, dec),
+                   "base_bars": n_bars, "base_height": round(height, 2),
+                   "pct_over": round((b["c"] / bh - 1) * 100, 2), "_t": closes_at}
+            if is_fx and pip:
+                hit["pips_over"] = round((b["c"] - bh) / pip, 1)
+            return hit
         if allow_short and b["c"] < bl:
-            return {"side": "sell", "price": round(b["c"], dec), "at": clock_label(closes_at),
-                    "bar_start": b["start"].strftime("%H:%M"), "bar_index": k,
-                    "base_high": round(bh, dec), "base_low": round(bl, dec),
-                    "base_bars": n_bars, "base_height": round(height, 2),
-                    "pct_over": round((1 - b["c"] / bl) * 100, 2), "_t": closes_at}
+            hit = {"side": "sell", "price": round(b["c"], dec), "at": clock_label(closes_at),
+                   "bar_start": b["start"].strftime("%H:%M"), "bar_index": k,
+                   "base_high": round(bh, dec), "base_low": round(bl, dec),
+                   "base_bars": n_bars, "base_height": round(height, 2),
+                   "pct_over": round((1 - b["c"] / bl) * 100, 2), "_t": closes_at}
+            if is_fx and pip:
+                hit["pips_over"] = round((bl - b["c"]) / pip, 1)
+            return hit
     return None
 
 
@@ -1337,10 +1343,15 @@ def cmd_range(a):
         def _print_range_hits(group):
             for h in group[:a.show]:
                 side_tag = "  " + h["side"].upper()
-                print("  %8s  %-6s%s %10s  base %s to %s (%g %s)  %+.2f%%  triggered %d min ago" % (
+                if market.is_fx(p) and h.get("pips_over") is not None:
+                    base_side = "base low" if h["side"] == "sell" else "base high"
+                    dist_s = "%.1f pips beyond the %s" % (h["pips_over"], base_side)
+                else:
+                    dist_s = "%+.2f%%" % h["pct_over"]
+                print("  %8s  %-6s%s %10s  base %s to %s (%g %s)  %s  triggered %d min ago" % (
                     h["at"], h["symbol"], side_tag, _fmt_price(h["price"], p, symbol=h["symbol"]),
                     _fmt_price(h["base_low"], p, symbol=h["symbol"]),
-                    _fmt_price(h["base_high"], p, symbol=h["symbol"]), h["base_height"], unit, h["pct_over"],
+                    _fmt_price(h["base_high"], p, symbol=h["symbol"]), h["base_height"], unit, dist_s,
                     h["minutes_since"]))
         if fresh_hits:
             print("Fresh (<= %d min):" % fresh_min)

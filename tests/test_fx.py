@@ -715,6 +715,47 @@ class FxPipelineTest(unittest.TestCase):
             self.assertEqual(r_tm1.returncode, 0, r_tm1.stderr)
             self.assertEqual(r_tm1.stdout, r_tm2.stdout)
             self.assertIn("History:", r_tm1.stdout)
+            self.assertIn("12-bar range", r_tm1.stdout)
+            self.assertIn("pips beyond the base low", r_ent.stdout)
+            self.assertNotIn("+0.00%", r_ent.stdout)
+            r_tm_atr = _cli("skills/trader-timemachine/timemachine.py", tm_args + ["--setup", "range", "--stop-rule", "atr"], cwd=d)
+            self.assertEqual(r_tm_atr.returncode, 0, r_tm_atr.stderr)
+            self.assertIn("History:", r_tm_atr.stdout)
+
+    def test_fx_range_stale_stops_at_exit_and_scan_pips(self):
+        def _cli(script, args, cwd):
+            return subprocess.run([sys.executable, os.path.join(ROOT, script)] + args, cwd=cwd, capture_output=True, text=True)
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "trader"), exist_ok=True)
+            cfg = os.path.join(d, "trader", "config.json")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                json.dump({"market": "fx", "paper": True, "allow_short": True}, fh)
+            r_ent = _cli(
+                "skills/trader-entry/entry.py",
+                ["check", "EURUSD", "--setup", "range", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--write"],
+                cwd=d,
+            )
+            self.assertEqual(r_ent.returncode, 1)
+            self.assertIn("STALE", r_ent.stdout)
+            self.assertIn("pips beyond the base high", r_ent.stdout)
+            self.assertNotIn("Next: set the stop", r_ent.stdout)
+
+            r_ex = _cli(
+                "skills/trader-exit/exit.py",
+                ["plan", "--config", cfg, "--from", "trader/entry.json", "--now", "2026-11-26 10:30"],
+                cwd=d,
+            )
+            self.assertEqual(r_ex.returncode, 1)
+            self.assertIn("this trigger is 85 min old; run /trader-entry again or give --entry yourself", r_ex.stderr)
+
+            r_scan = _cli(
+                "skills/trader-scanner/scan.py",
+                ["range", "--offline", FX_DIR, "--now", "2026-11-26 10:30", "--no-write"],
+                cwd=d,
+            )
+            self.assertEqual(r_scan.returncode, 0, r_scan.stderr)
+            self.assertIn("pips beyond the base", r_scan.stdout)
+            self.assertNotIn("+0.00%", r_scan.stdout)
 
 
 if __name__ == "__main__":
