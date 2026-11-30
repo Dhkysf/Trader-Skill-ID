@@ -8,7 +8,8 @@ description: >
   Use when the user says "build ticket", "fill", "close my position",
   "flatten", "get me out", "buat tiket", "catat fill", "tutup posisi", or
   "konfirmasi order". Not financial advice.
-argument-hint: "[order number]"
+metadata:
+  argument-hint: "[order number]"
 ---
 
 # trader-broker
@@ -18,6 +19,10 @@ PASS fingerprint in `trader/state/risk.json`, records your explicit per-order
 `"yes"`, and logs paper or manual fills in `trader/state/broker.json`. No skill
 places an order by itself; you enter the ticket in your broker app yourself.
 Not financial advice.
+
+`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-broker` in this repo, `.agents/skills/trader-broker` or your agent's skills folder in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+
+Example dates are examples; use live data (no --now/--offline) unless the user asks for a replay.
 
 ## Commands
 
@@ -84,3 +89,9 @@ Enter this ticket in your broker app yourself, then log the fill with:
 - Always confirm each order with `"yes"` before logging a fill.
 - For forex, use only a broker licensed in Indonesia (check the official Bappebti list before depositing).
 - Not financial advice.
+
+## Agent notes
+
+- **Antigravity**: keep command permissions on `ask` and never use Turbo mode in a trading workspace.
+- **Claude Code**: keep `Bash` on `ask` in a trading folder.
+- **Other agents**: approve shell commands one by one.

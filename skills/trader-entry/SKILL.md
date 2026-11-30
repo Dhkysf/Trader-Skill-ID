@@ -9,7 +9,8 @@ description: >-
   to get in", "watch BBCA", "has it broken out", "entry signal", "time my
   entry", "kapan masuk", "pantau BBCA", "sinyal entry", "sudah breakout", or
   after /trader-scanner and /trader-news, before /trader-exit.
-argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m] [--side buy|sell]"
+metadata:
+  argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m] [--side buy|sell]"
 ---
 
 # trader-entry
@@ -21,7 +22,9 @@ CLOSES above it is. Then it says the time and the price, writes them down for
 the Exit Planner, and stops. It never buys anything. Day trading loses most
 people money, and a clean signal does not change that.
 
-`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-entry` in this repo, `.agents/skills/trader-entry` in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-entry` in this repo, `.agents/skills/trader-entry` or your agent's skills folder in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+
+Example dates are examples; use live data (no --now/--offline) unless the user asks for a replay.
 
 ```bash
 python "<skill-dir>/entry.py" check BBCA                  # 15-minute opening range, 5-minute bars
@@ -79,8 +82,8 @@ day bar by bar without waiting.
 2. Run `entry.py check SYMBOL`. Tell the user the status in one line:
    waiting and how far, triggered at what time and price, or expired.
 3. To wait for it, the agent can run `entry.py watch SYMBOL --until 15:30` in
-   the background, or `entry.py check SYMBOL --write` on a `/loop` every 5
-   minutes. `watch` wakes just after each bar closes, prints one line per
+   the background, or `entry.py check SYMBOL --write` every 5 minutes on a
+   recurring/scheduled task supported by your agent. `watch` wakes just after each bar closes, prints one line per
    bar, and exits 0 on the trigger (it writes `trader/entry.json`) or 1 when
    the setup expires. Keep the computer awake while it watches: a sleeping
    laptop pauses it, and it catches up, late, when it wakes.
@@ -137,7 +140,12 @@ watch: nobody is there to say yes.
 - Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
 - Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user approved the agent's own permission prompt because the order tool is set to `ask` in Antigravity
-  permissions. Never set an order tool to `allow`.
+  user approved the agent's own command permission prompt (keep command execution on `ask`, never auto-approve).
 - No options, margin, short selling or leverage unless the config allows it and the user confirms.
 - Broker keys live in environment variables, never in the chat.
+
+## Agent notes
+
+- **Antigravity**: keep command permissions on `ask` and never use Turbo mode in a trading workspace.
+- **Claude Code**: keep `Bash` on `ask` in a trading folder.
+- **Other agents**: approve shell commands one by one.

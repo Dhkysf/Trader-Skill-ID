@@ -38,8 +38,10 @@ active market profile. When omitted or empty, it defaults to `"idx"`.
 
 Each skill script adds `<script dir>/../trader-core` to `sys.path` and imports
 `market`. This works from any working directory, both in this repository
-(`skills/trader-*/`) and when copied into a workspace's `.agents/skills/`
-folder:
+(`skills/trader-*/`) and when copied into `.agents/skills/`, `.claude/skills/`,
+or any other agent's skills folder:
+
+Example dates are examples; use live data (no --now/--offline) unless the user asks for a replay.
 
 ```python
 _CORE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "trader-core"))

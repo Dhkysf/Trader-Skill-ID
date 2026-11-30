@@ -10,7 +10,8 @@ description: >-
   "set my stop and target", "plan the exit", "stop loss", "what's my R",
   "rencana keluar", "pasang stop dan target", "hitung R", or right after
   /trader-entry triggers, before /trader-timemachine.
-argument-hint: "[--stop or-mid|or-low|price:X|pct:X|atr:K] [--target 2R|1R|price:X]"
+metadata:
+  argument-hint: "[--stop or-mid|or-low|price:X|pct:X|atr:K] [--target 2R|1R|price:X]"
 ---
 
 # trader-exit
@@ -22,7 +23,9 @@ anything in the middle of a fast move. A stop is a plan, not a guarantee: a
 gap or a fast market can fill past it. Day trading loses most people money,
 and a neat plan does not change that.
 
-`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-exit` in this repo, `.agents/skills/trader-exit` in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-exit` in this repo, `.agents/skills/trader-exit` or your agent's skills folder in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+
+Example dates are examples; use live data (no --now/--offline) unless the user asks for a replay.
 
 ```bash
 python "<skill-dir>/exit.py" plan                          # trader/entry.json: midpoint stop, 2R target
@@ -83,7 +86,7 @@ A level setup has no opening range to lean on, so it needs a stop you name.
 6. Hand off to `/trader-timemachine` to replay the plan, then `/trader-budget`
    to size it to the max loss per trade. Offer `/trader-alerts` for the stop,
    the target and the flat-by time. The agent can keep `entry.py watch` running
-   in the background or on a `/loop` until a setup triggers, then come here.
+   in the background or on a recurring/scheduled task supported by your agent until a setup triggers, then come here.
 
 ## Example
 
@@ -124,7 +127,12 @@ make a plan pass, and never calls a stop a guarantee.
 - Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
 - Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user approved the agent's own permission prompt because the order tool is set to `ask` in Antigravity
-  permissions. Never set an order tool to `allow`.
+  user approved the agent's own command permission prompt (keep command execution on `ask`, never auto-approve).
 - No options, margin, short selling or leverage unless the config allows it and the user confirms.
 - Broker keys live in environment variables, never in the chat.
+
+## Agent notes
+
+- **Antigravity**: keep command permissions on `ask` and never use Turbo mode in a trading workspace.
+- **Claude Code**: keep `Bash` on `ask` in a trading folder.
+- **Other agents**: approve shell commands one by one.

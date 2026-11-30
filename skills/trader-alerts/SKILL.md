@@ -9,7 +9,8 @@ description: >-
   "alert me when", "tell me if BBCA hits", "watch my stop", "is the market
   open", "pasang alert", "ingatkan saya", "apakah bursa buka", or right after
   /trader-exit writes a plan.
-argument-hint: "[ticker] [price]"
+metadata:
+  argument-hint: "[ticker] [price]"
 ---
 
 # trader-alerts
@@ -20,7 +21,9 @@ nothing is sold by this skill. With a bracket order the stop-loss and the
 take-profit already sit at the broker and do the work; the alerts tell the
 user what happened and when it is time to be flat.
 
-`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-alerts` in this repo, `.agents/skills/trader-alerts` in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-alerts` in this repo, `.agents/skills/trader-alerts` or your agent's skills folder in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+
+Example dates are examples; use live data (no --now/--offline) unless the user asks for a replay.
 
 ```bash
 python "<skill-dir>/alerts.py" clock                          # IDX open or closed, next open
@@ -91,7 +94,7 @@ list is unknown.
 1. Right after trader-exit writes the plan, run `add --from-plan`. Confirm
    the three alerts back to the user: the stop, the target and the flat-by time.
 2. Run `check` while the trade is open: every few minutes from a
-   scheduled task or `/loop`. Each run fetches only the tickers in today's
+   recurring/scheduled task supported by your agent. Each run fetches only the tickers in today's
    rules and rings each alert once. A check reads the latest delayed quote;
    it is not a live feed, and a price can pass a level between two checks.
 3. Tell the user what rang in one line each. A stop or target alert means the
@@ -139,7 +142,12 @@ live, and never predicts where a price is going.
 - Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
 - Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user approved the agent's own permission prompt because the order tool is set to `ask` in Antigravity
-  permissions. Never set an order tool to `allow`.
+  user approved the agent's own command permission prompt (keep command execution on `ask`, never auto-approve).
 - No options, margin, short selling or leverage unless the config allows it and the user confirms.
 - Broker keys live in environment variables, never in the chat.
+
+## Agent notes
+
+- **Antigravity**: keep command permissions on `ask` and never use Turbo mode in a trading workspace.
+- **Claude Code**: keep `Bash` on `ask` in a trading folder.
+- **Other agents**: approve shell commands one by one.

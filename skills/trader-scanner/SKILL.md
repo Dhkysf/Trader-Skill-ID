@@ -10,7 +10,8 @@ description: >-
   "what is breaking out", "opening range breakouts", "scan for bull flags",
   "oversold stocks", "scan saham", "cari setup", "saham breakout", "scan forex",
   or at the start of a trading day before /trader-news.
-argument-hint: "[universe | daily | orb] [--at HH:MM]"
+metadata:
+  argument-hint: "[universe | daily | orb] [--at HH:MM]"
 ---
 
 # trader-scanner
@@ -22,7 +23,9 @@ setup on a chart is not a prediction. Most people who day trade lose money;
 the scanner does not change that. It only saves you from flipping through
 5,000 charts by hand.
 
-`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-scanner` in this repo, `.agents/skills/trader-scanner` in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-scanner` in this repo, `.agents/skills/trader-scanner` or your agent's skills folder in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+
+Example dates are examples; use live data (no --now/--offline) unless the user asks for a replay.
 
 ```bash
 python "<skill-dir>/scan.py" universe --from data/daftar-saham.csv # -> trader/universe.txt
@@ -166,7 +169,12 @@ never calls data real time, and never promises that a setup works.
 - Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
 - Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user approved the agent's own permission prompt because the order tool is set to `ask` in Antigravity
-  permissions. Never set an order tool to `allow`.
+  user approved the agent's own command permission prompt (keep command execution on `ask`, never auto-approve).
 - No options, margin, short selling or leverage unless the config allows it and the user confirms.
 - Broker keys live in environment variables, never in the chat.
+
+## Agent notes
+
+- **Antigravity**: keep command permissions on `ask` and never use Turbo mode in a trading workspace.
+- **Claude Code**: keep `Bash` on `ask` in a trading folder.
+- **Other agents**: approve shell commands one by one.

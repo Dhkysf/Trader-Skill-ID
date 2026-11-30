@@ -9,7 +9,8 @@ description: >-
   when the user says "check my order", "is this safe", "risk check", "can I
   take this trade", "cek risiko", "aman gak order ini", "cek aturan", or
   before /trader-broker, always.
-argument-hint: "[path to orders.json]"
+metadata:
+  argument-hint: "[path to orders.json]"
 ---
 
 # trader-risk
@@ -20,7 +21,9 @@ BLOCK is final for that order: it does not go to the user for a yes, and it
 does not go to the broker. Most people who day trade lose money. These limits
 keep each loss and each day's losses small. They do not make a trade win.
 
-`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-risk` in this repo, `.agents/skills/trader-risk` in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-risk` in this repo, `.agents/skills/trader-risk` or your agent's skills folder in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+
+Example dates are examples; use live data (no --now/--offline) unless the user asks for a replay.
 
 ```bash
 python "<skill-dir>/check.py"                           # trader/ files; writes trader/state/risk.json
@@ -164,7 +167,12 @@ When `"market": "idx"` is set in `trader/config.json`:
 - Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
 - Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user approved the agent's own permission prompt because the order tool is set to `ask` in Antigravity
-  permissions. Never set an order tool to `allow`.
+  user approved the agent's own command permission prompt (keep command execution on `ask`, never auto-approve).
 - No options, margin, short selling or leverage unless the config allows it and the user confirms.
 - Broker keys live in environment variables, never in the chat.
+
+## Agent notes
+
+- **Antigravity**: keep command permissions on `ask` and never use Turbo mode in a trading workspace.
+- **Claude Code**: keep `Bash` on `ask` in a trading folder.
+- **Other agents**: approve shell commands one by one.

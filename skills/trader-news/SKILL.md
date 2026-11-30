@@ -9,7 +9,8 @@ description: >-
   says "any news on BBCA", "why is this moving", "what's the news on my
   watchlist", "morning briefing", "berita saham", "kenapa saham ini gerak",
   "berita watchlist", "pantau berita", or after /trader-scanner finds setups.
-argument-hint: "[tickers]"
+metadata:
+  argument-hint: "[tickers]"
 ---
 
 # trader-news
@@ -20,7 +21,9 @@ feeds that carry those first, for every stock on the watchlist, and tells you
 only what is new. It also prints how far each stock has moved today, so a
 headline and a move sit side by side.
 
-`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-news` in this repo, `.agents/skills/trader-news` in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-news` in this repo, `.agents/skills/trader-news` or your agent's skills folder in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+
+Example dates are examples; use live data (no --now/--offline) unless the user asks for a replay.
 
 ```bash
 python "<skill-dir>/news.py"                         # watchlist + plan + portfolio
@@ -66,8 +69,7 @@ python "<skill-dir>/news.py" --json
    `/trader-exit`: an earnings date inside the trade, a halt, an offering.
    Never act on a headline alone.
 
-During the session: `/loop 15m /trader-news`, or a scheduled task each
-morning before the open.
+During the session: run `news.py` every 15 minutes on a recurring/scheduled task supported by your agent, or each morning before the open.
 
 ## Example
 

@@ -8,7 +8,8 @@ description: >-
   "how many shares", "how many lots", "size this trade", "I have Rp
   10,000,000", "hitung lot", "berapa lot", "atur modal", or after
   /trader-exit writes a plan.
-argument-hint: "[budget in rupiah]"
+metadata:
+  argument-hint: "[budget in rupiah]"
 ---
 
 # trader-budget
@@ -20,7 +21,9 @@ proposal only. trader-risk checks it and trader-broker asks the user yes or
 no. Day trading loses most people money. Sizing to a max loss keeps each
 loss small; it does not make a trade win.
 
-`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-budget` in this repo, `.agents/skills/trader-budget` in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+`<skill-dir>` is the folder that holds this SKILL.md (`skills/trader-budget` in this repo, `.agents/skills/trader-budget` or your agent's skills folder in a workspace). Commands below use `python` (use `python3` on macOS/Linux).
+
+Example dates are examples; use live data (no --now/--offline) unless the user asks for a replay.
 
 ```bash
 python "<skill-dir>/size.py"                        # trader/plan.json + trader/config.json
@@ -162,7 +165,12 @@ When `"market": "fx"` is set in `trader/config.json` (see `config.fx.example.jso
 - Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
 - Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
   passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user approved the agent's own permission prompt because the order tool is set to `ask` in Antigravity
-  permissions. Never set an order tool to `allow`.
+  user approved the agent's own command permission prompt (keep command execution on `ask`, never auto-approve).
 - No options, margin, short selling or leverage unless the config allows it and the user confirms.
 - Broker keys live in environment variables, never in the chat.
+
+## Agent notes
+
+- **Antigravity**: keep command permissions on `ask` and never use Turbo mode in a trading workspace.
+- **Claude Code**: keep `Bash` on `ask` in a trading folder.
+- **Other agents**: approve shell commands one by one.
