@@ -651,7 +651,7 @@ def orb_window(now_utc, at, or_minutes, until, explicit_day=None, p=None, sessio
 
 
 def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_volume=0, confirm=None,
-             max_confirm=None, p=None, session_name=None, allow_short=False):
+             max_confirm=None, p=None, session_name=None, allow_short=False, fresh_min=15):
     """stage1 = {SYM: series} with closes (spark or v8). confirm(sym) -> series with highs/lows
     (None = use the stage-1 series). With confirm and max_confirm, only the max_confirm most
     traded candidates (price x volume so far) are confirmed; the rest are counted as unconfirmed.
@@ -700,6 +700,9 @@ def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_volume
             hits.append(dict({"symbol": sym, "setups": ["orb"]}, **h))
     hits.sort(key=lambda x: (x["_t"], x["symbol"]))
     for h in hits:
+        mins = int((cutoff - h["_t"]).total_seconds() // 60)
+        h["minutes_since"] = mins
+        h["fresh"] = mins <= fresh_min
         del h["_t"]
     counts["hits"] = len(hits)
     return hits, counts, failed
@@ -812,7 +815,7 @@ def range_hit(bars, n_bars, min_range, max_range, p=None, symbol=None, allow_sho
 
 
 def scan_range(stage1, symbols, win, cutoff, n_bars, min_range, max_range, min_price=0.0, min_volume=0,
-               confirm=None, max_confirm=None, p=None, allow_short=False):
+               confirm=None, max_confirm=None, p=None, allow_short=False, fresh_min=15):
     """Two-stage rolling range breakout scan inside continuous session `win`."""
     counts = {"requested": len(symbols), "fetched": 0, "unusable": 0, "illiquid": 0, "scanned": 0,
               "candidates": 0, "confirmed": 0, "unconfirmed": 0}
@@ -857,6 +860,9 @@ def scan_range(stage1, symbols, win, cutoff, n_bars, min_range, max_range, min_p
             hits.append(dict({"symbol": sym, "setups": ["range"]}, **h))
     hits.sort(key=lambda x: (-x["_t"].timestamp(), x["symbol"]))
     for h in hits:
+        mins = int((cutoff - h["_t"]).total_seconds() // 60)
+        h["minutes_since"] = mins
+        h["fresh"] = mins <= fresh_min
         del h["_t"]
     counts["hits"] = len(hits)
     return hits, counts, failed
@@ -1136,9 +1142,13 @@ def cmd_orb(a):
             if len(done) % 50 == 0:
                 progress(a, "  stage 2: %d v8 charts so far" % len(done))
             return parse_chart(yahoo_get(chart_path(sym, rng, "%dm" % BAR_MIN, p)), sym)
+    fresh_min = getattr(a, "fresh", 15)
+    if fresh_min < 0:
+        raise ScanError("--fresh must be 0 or more minutes")
     allow_short = market.allows_short(p, cfg)
     hits, counts, failed2 = scan_orb(data, symbols, day, cutoff, a.or_minutes, min_price, min_volume, confirm,
-                                     a.max_confirm, p=p, session_name=session_name, allow_short=allow_short)
+                                     a.max_confirm, p=p, session_name=session_name, allow_short=allow_short,
+                                     fresh_min=fresh_min)
     failed = dict(failed or {})
     failed.update(failed2)
     nfailed = len([s for s in symbols if s in failed])
@@ -1214,6 +1224,11 @@ def cmd_orb(a):
             print("  ... and %d more in the watchlist (--show N for more)." % (len(hits) - a.show))
     else:
         print("No chart broke out of its opening range by %s." % clock_label(cutoff))
+    if hits:
+        fresh_syms = [h["symbol"] for h in hits if h.get("fresh")]
+        stale_syms = [h["symbol"] for h in hits if not h.get("fresh")]
+        print("Fresh (<= %d min): %s. Stale (older, do not chase): %s."
+              % (fresh_min, ", ".join(fresh_syms) or "none", ", ".join(stale_syms) or "none"))
     if not a.no_write:
         print("Wrote %s (mode orb, %d hit%s)." % (a.out, len(hits), "" if len(hits) == 1 else "s"))
     if delay:
@@ -1274,9 +1289,13 @@ def cmd_range(a):
             if len(done) % 50 == 0:
                 progress(a, "  stage 2: %d v8 charts so far" % len(done))
             return parse_chart(yahoo_get(chart_path(sym, rng, "%dm" % BAR_MIN, p)), sym)
+    fresh_min = getattr(a, "fresh", 15)
+    if fresh_min < 0:
+        raise ScanError("--fresh must be 0 or more minutes")
     allow_short = market.allows_short(p, cfg)
     hits, counts, failed2 = scan_range(data, symbols, win, cutoff, a.bars, min_range, max_range,
-                                       min_price, min_volume, confirm, a.max_confirm, p=p, allow_short=allow_short)
+                                       min_price, min_volume, confirm, a.max_confirm, p=p, allow_short=allow_short,
+                                       fresh_min=fresh_min)
     failed = dict(failed or {})
     failed.update(failed2)
     nfailed = len([s for s in symbols if s in failed])
@@ -1311,14 +1330,24 @@ def cmd_range(a):
              (" (%s under the price / volume floor)" % "{:,}".format(counts["illiquid"])) if counts["illiquid"] else "",
              "{:,}".format(counts["candidates"]), "{:,}".format(counts["confirmed"])))
     if hits:
+        fresh_hits = [h for h in hits if h.get("fresh")]
+        stale_hits = [h for h in hits if not h.get("fresh")]
         print("%d of %s charts broke out of their %d-bar base by %s:"
               % (len(hits), "{:,}".format(counts["scanned"]), a.bars, clock_label(cutoff)))
-        for h in hits[:a.show]:
-            side_tag = "  " + h["side"].upper()
-            print("  %8s  %-6s%s %10s  base %s to %s (%g %s)  %+.2f%%" % (
-                h["at"], h["symbol"], side_tag, _fmt_price(h["price"], p, symbol=h["symbol"]),
-                _fmt_price(h["base_low"], p, symbol=h["symbol"]),
-                _fmt_price(h["base_high"], p, symbol=h["symbol"]), h["base_height"], unit, h["pct_over"]))
+        def _print_range_hits(group):
+            for h in group[:a.show]:
+                side_tag = "  " + h["side"].upper()
+                print("  %8s  %-6s%s %10s  base %s to %s (%g %s)  %+.2f%%  triggered %d min ago" % (
+                    h["at"], h["symbol"], side_tag, _fmt_price(h["price"], p, symbol=h["symbol"]),
+                    _fmt_price(h["base_low"], p, symbol=h["symbol"]),
+                    _fmt_price(h["base_high"], p, symbol=h["symbol"]), h["base_height"], unit, h["pct_over"],
+                    h["minutes_since"]))
+        if fresh_hits:
+            print("Fresh (<= %d min):" % fresh_min)
+            _print_range_hits(fresh_hits)
+        if stale_hits:
+            print("Stale (older than %d min: price has moved, do not chase):" % fresh_min)
+            _print_range_hits(stale_hits)
     else:
         print("No chart broke out of its %d-bar base by %s." % (a.bars, clock_label(cutoff)))
     if not a.no_write:
@@ -1366,6 +1395,7 @@ def main(argv=None):
     p = sub.add_parser("orb", help="opening-range breakouts so far today")
     common(p)
     p.add_argument("--or-minutes", type=int, default=15)
+    p.add_argument("--fresh", type=int, default=15, help="minutes a trigger stays fresh (default 15)")
     p.add_argument("--session", choices=["london", "newyork"], help="ORB session open (fx: london or newyork)")
     p.add_argument("--max-confirm", type=int, default=MAX_CONFIRM,
                    help="v8 charts to fetch in stage 2, most traded first (%d; 0 = all)" % MAX_CONFIRM)
@@ -1375,6 +1405,7 @@ def main(argv=None):
     p = sub.add_parser("range", help="rolling N-bar range breakouts in the current session")
     common(p)
     p.add_argument("--bars", type=int, default=RANGE_BARS_DEFAULT, help="base length in 5m bars (default 12, min 6)")
+    p.add_argument("--fresh", type=int, default=15, help="minutes a trigger stays fresh (default 15)")
     p.add_argument("--min-range", type=float, default=None, help="min base height (pips for fx, %% for IDX)")
     p.add_argument("--max-range", type=float, default=None, help="max base height (pips for fx, %% for IDX)")
     p.add_argument("--max-confirm", type=int, default=MAX_CONFIRM,

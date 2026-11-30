@@ -388,7 +388,7 @@ def early_cutoff(day, t, close_dt, open_t, std_close):
 
 def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=None,
              min_volume_x=None, cfg=None, p=None, side="buy", session_name=None,
-             base_bars=12, min_range=None, max_range=None):
+             base_bars=12, min_range=None, max_range=None, fresh_min=15):
     """Pure function: the setup's status at now_utc from one session's bars."""
     try:
         prof = p or market.from_config(cfg)
@@ -526,7 +526,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     if setup == "range":
         return _eval_range(res, bars, pending, local, open_dt, close_dt, before, cutoff,
                            breaks, break_min, break_buf, min_volume_x, prof, sym, pdec,
-                           is_short, dt, day, early, int(base_bars), min_range, max_range)
+                           is_short, dt, day, early, int(base_bars), min_range, max_range, int(fresh_min))
 
     or_bars = [b for b in bars if b["slot"] < n_or]
     avg_vol = (sum(b["v"] for b in or_bars) / float(len(or_bars))) if or_bars else None
@@ -634,7 +634,7 @@ def _range_bounds(prof, min_range, max_range):
 
 def _eval_range(res, bars, pending, local, open_dt, close_dt, before, cutoff,
                 breaks, break_min, break_buf, min_volume_x, prof, sym, pdec,
-                is_short, dt, day, early, base_bars, min_range, max_range):
+                is_short, dt, day, early, base_bars, min_range, max_range, fresh_min=15):
     lo_r, hi_r = _range_bounds(prof, min_range, max_range)
     is_fx = market.is_fx(prof)
     pip = float(market.pip_size(prof, sym)) if is_fx else None
@@ -682,12 +682,20 @@ def _eval_range(res, bars, pending, local, open_dt, close_dt, before, cutoff,
                        "vs_level_pct": r2(100.0 * (1 - last["c"] / lvl) if is_short else 100.0 * (last["c"] / lvl - 1))}
         dir_w = "below" if is_short else "above"
         range_w = "the base low" if is_short else "the base high"
-        res.update(status="triggered", phase="open" if local < close_dt else "after-close",
-                   reason="the %s bar closed %s %s" % (short(trig["et"]), dir_w, range_w))
+        mins = int((local - trig["end"]).total_seconds() // 60)
+        is_fresh = mins <= fresh_min
+        res["minutes_since"] = mins
+        res["fresh"] = is_fresh
+        res["fresh_min"] = fresh_min
+        if is_fresh:
+            res.update(status="triggered", phase="open" if local < close_dt else "after-close",
+                       reason="the %s bar closed %s %s (triggered %d min ago)" % (short(trig["et"]), dir_w, range_w, mins))
+        else:
+            res.update(status="stale", phase="open" if local < close_dt else "after-close",
+                       reason="triggered %d min ago - Stale (older than %d min: price has moved, do not chase)" % (mins, fresh_min))
         res["trigger"] = {"time": ampm(trig["end"]), "close_time": hm(trig["end"]), "bar_start": hm(trig["et"]),
                           "bar_index": trig["slot"], "price": r2(trig["c"], pdec), "close": trig["c"],
                           "volume": trig["v"], "volume_x": r2(vx), "pct_over": r2(pct_over)}
-        res["minutes_since"] = int((local - trig["end"]).total_seconds() // 60)
         if dt and utc_of(dt) < market.local_to_utc(prof, trig["end"]):
             res["data_note"] = ("Yahoo's last trade is %s, before this bar closed: its close can still move a tick or two"
                                 % market.to_local(prof, utc_of(dt)).strftime("%H:%M:%S"))
@@ -744,6 +752,8 @@ def entry_doc(res, now_utc):
         doc["base_high"] = res.get("base_high")
         doc["base_low"] = res.get("base_low")
         doc["base_bars"] = res.get("base_bars")
+        doc["minutes_since"] = res.get("minutes_since")
+        doc["fresh"] = res.get("fresh")
     return doc
 
 
@@ -758,7 +768,7 @@ def write_json(path, doc):
 
 # ---------------------------------------------------------------- words
 
-LABEL = {"triggered": "TRIGGERED", "waiting": "WAITING", "expired": "EXPIRED", "no-data": "NO DATA"}
+LABEL = {"triggered": "TRIGGERED", "stale": "STALE", "waiting": "WAITING", "expired": "EXPIRED", "no-data": "NO DATA"}
 PHASE_LABEL = {"pre-open": "NOT OPEN YET", "forming": "RANGE FORMING", "lunch-break": "LUNCH BREAK", "closed": "MARKET CLOSED"}
 SHORT = {"pre-open": "not open", "forming": "forming", "lunch-break": "lunch", "closed": "closed"}
 
@@ -806,18 +816,22 @@ def describe(res):
         lvl_w = (("the range low" if is_short else "the range high") if res["setup"] == "orb"
                  else ("the base low" if is_short else "the base high") if res["setup"] == "range"
                  else "the level")
-        out.append("TRIGGERED %s at %s: the %s bar (bar %d%s) closed %s %s %s (%+.2f%%%s)." % (
+        out.append("%s %s at %s: the %s bar (bar %d%s) closed %s %s %s (%+.2f%%%s)." % (
+            "STALE" if res["status"] == "stale" else "TRIGGERED",
             t["time"], _px(t["price"], p, symbol=res["symbol"]), short(datetime.datetime.strptime(t["bar_start"], "%H:%M")),
             t["bar_index"], delay_note, dir_w, lvl_w, _px(res["level"], p, symbol=res["symbol"]), t["pct_over"],
             (", %.2fx the range's volume" % t["volume_x"]) if res.get("min_volume_x") and t.get("volume_x") else ""))
         step = INTERVALS[res["interval"]] // 60
-        if res.get("minutes_since", 0) > step and res.get("last"):
+        if res["status"] == "stale":
+            out.append("triggered %d min ago - Stale (older than %d min: price has moved, do not chase)." % (
+                res.get("minutes_since", 0), res.get("fresh_min", 15)))
+        elif res.get("minutes_since", 0) > step and res.get("last"):
             out.append("That was %d minutes ago; the last close is %s (%s bar). A late entry is a different "
                        "trade: the price, the stop distance and the odds have moved." % (
                            res["minutes_since"], _px(res["last"]["close"], p, symbol=res["symbol"]), res["last"]["bar_start"]))
         if res.get("data_note"):
             out.append(res["data_note"] + ".")
-        if res.get("minutes_since", 0) > step:
+        if res["status"] == "stale" or res.get("minutes_since", 0) > step:
             out.append("Nothing was placed.")
         else:
             out.append("This is the moment to get in, if you take the trade. Nothing was placed.")
@@ -1039,9 +1053,11 @@ def _opts(a, cfg):
         raise EntryError("--min-volume-x must be above 0")
     if a.level is not None and a.level <= 0:
         raise EntryError("--level must be a price above 0")
+    if a.fresh < 0:
+        raise EntryError("--fresh must be 0 or more minutes")
     opts = {"setup": a.setup, "or_minutes": a.or_minutes, "interval": a.interval, "level": a.level,
             "min_volume_x": a.min_volume_x, "cfg": cfg, "side": side,
-            "base_bars": a.bars, "min_range": a.min_range, "max_range": a.max_range}
+            "base_bars": a.bars, "min_range": a.min_range, "max_range": a.max_range, "fresh_min": a.fresh}
     if getattr(a, "session", None):
         opts["session_name"] = a.session
     return opts
@@ -1181,6 +1197,7 @@ def main(argv=None):
         p.add_argument("--bars", type=int, default=12, help="base length in 5m bars for --setup range (default 12, min 6)")
         p.add_argument("--min-range", type=float, default=None, help="min base height (pips for fx, %% for IDX)")
         p.add_argument("--max-range", type=float, default=None, help="max base height (pips for fx, %% for IDX)")
+        p.add_argument("--fresh", type=int, default=15, help="minutes a range trigger stays fresh (default 15)")
         p.add_argument("--interval", choices=["5m", "1m"], default="5m")
         p.add_argument("--level", type=float, help="the price to close above (--setup level)")
         p.add_argument("--min-volume-x", type=float, help="trigger bar volume vs the range bars' average")

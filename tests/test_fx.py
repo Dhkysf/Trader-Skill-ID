@@ -402,6 +402,34 @@ class FxCliTest(unittest.TestCase):
         self.assertEqual(dr["status"], "waiting")
         self.assertEqual(dr["phase"], "forming")
 
+    def test_range_stale_after_30_minutes(self):
+        # Same EURUSD 07:55 bar (closes 08:00 ET) checked 30 min later at 08:30 ET -> stale (exit 1)
+        r_ent = self._run_cli(
+            "trader-entry", "entry.py",
+            ["check", "EURUSD", "--setup", "range", "--offline", EURUSD_GZ, "--now", "2026-11-26 08:30"],
+            {"market": "fx", "allow_short": True},
+        )
+        self.assertEqual(r_ent.returncode, 1)
+        self.assertIn("triggered 30 min ago", r_ent.stdout)
+        self.assertIn("Stale (older than 15 min: price has moved, do not chase)", r_ent.stdout)
+
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "trader"), exist_ok=True)
+            with open(os.path.join(d, "trader", "config.json"), "w", encoding="utf-8") as fh:
+                json.dump({"market": "fx", "allow_short": True}, fh)
+            r_scan = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "skills", "trader-scanner", "scan.py"),
+                 "range", "--symbols", "EURUSD", "--offline", FX_DIR, "--now", "2026-11-26 08:30"],
+                cwd=d, capture_output=True, text=True,
+            )
+            self.assertEqual(r_scan.returncode, 0, r_scan.stderr)
+            self.assertIn("Stale (older than 15 min: price has moved, do not chase)", r_scan.stdout)
+            self.assertIn("triggered 30 min ago", r_scan.stdout)
+            with open(os.path.join(d, "trader", "watchlist.json"), encoding="utf-8") as fh:
+                wl = json.load(fh)
+            self.assertEqual(wl["hits"][0]["minutes_since"], 30)
+            self.assertFalse(wl["hits"][0]["fresh"])
+
 
 class FxPipelineTest(unittest.TestCase):
     def setUp(self):
