@@ -11,7 +11,7 @@ description: >-
   "oversold stocks", "scan saham", "cari setup", "saham breakout", "scan forex",
   or at the start of a trading day before /trader-news.
 metadata:
-  argument-hint: "[universe | daily | orb] [--at HH:MM]"
+  argument-hint: "[universe | daily | orb | range] [--at HH:MM]"
 ---
 
 # trader-scanner
@@ -34,6 +34,7 @@ python "<skill-dir>/scan.py" daily --symbols BBCA,BBRI,BMRI  # or --watchlist FI
 python "<skill-dir>/scan.py" orb                            # after 09:20 WIB -> trader/watchlist.json
 python "<skill-dir>/scan.py" orb --at 09:35                 # cut the clock at 09:35 WIB
 python "<skill-dir>/scan.py" orb --session london            # forex London open ORB
+python "<skill-dir>/scan.py" range --bars 12                # rolling 12-bar range breakout (any time mid-session)
 python "<skill-dir>/scan.py" orb --watchlist trader/watchlist.json --json
 ```
 
@@ -98,6 +99,13 @@ to CLOSE above the range high, at that bar's close time.
    count it skipped. `--max-confirm 0` checks them all.
 
 For a fast answer, scan the daily watchlist or a list of names you trade
+
+## ORB vs. rolling range (`range`)
+
+- **Use `orb`** right after a session open: IDX 09:15-10:30 WIB, FX London 15:00 WIB, FX New York 20:00 WIB (winter).
+- **Use `range`** at any time mid-session when ORB hits are already old: IDX morning (09:00-12:00 WIB) or afternoon (13:30-15:50 WIB), and FX between London and New York (e.g. 16:30-19:30 WIB) or during NY.
+- The `range` base is the last `--bars` (default 12 = 1 hour, min 6) closed 5-minute bars strictly inside the current continuous session (never crossing the IDX lunch break, FX weekend, or 17:00 ET rollover). Height is filtered by `--min-range` / `--max-range` (defaults: FX 8-40 pips, IDX 0.5-3.0%).
+- Out of scope here: exit stop rules and timemachine support for `range` (next task), and other intraday setups.
 (`--watchlist`, `--symbols`).
 
 A chart is usable only when every 5-minute bar from 09:00 WIB to the cutoff is

@@ -342,6 +342,66 @@ class FxCliTest(unittest.TestCase):
                 self.assertEqual(r4.returncode, 0, r4.stderr)
                 self.assertEqual(r3.stdout, r4.stdout)
 
+    def test_range_fx_long_short_and_rollover(self):
+        # 1. Mid-session long range trigger on 2026-11-26 08:05 ET (07:55 bar closes 08:00)
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "trader"), exist_ok=True)
+            with open(os.path.join(d, "trader", "config.json"), "w", encoding="utf-8") as fh:
+                json.dump({"market": "fx", "allow_short": True}, fh)
+            r_scan = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "skills", "trader-scanner", "scan.py"),
+                 "range", "--symbols", "EURUSD", "--offline", FX_DIR, "--now", "2026-11-26 08:05"],
+                cwd=d, capture_output=True, text=True,
+            )
+            self.assertEqual(r_scan.returncode, 0, r_scan.stderr)
+            with open(os.path.join(d, "trader", "watchlist.json"), encoding="utf-8") as fh:
+                wl = json.load(fh)
+            self.assertEqual(wl["mode"], "range")
+            self.assertEqual(len(wl["hits"]), 1)
+            h = wl["hits"][0]
+            self.assertEqual(h["side"], "buy")
+            self.assertEqual(h["base_bars"], 12)
+            self.assertAlmostEqual(h["base_high"], 1.09794, places=5)
+            self.assertAlmostEqual(h["base_low"], 1.09709, places=5)
+
+            r_ent = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "skills", "trader-entry", "entry.py"),
+                 "check", "EURUSD", "--setup", "range", "--offline", EURUSD_GZ, "--now", "2026-11-26 08:05", "--write"],
+                cwd=d, capture_output=True, text=True,
+            )
+            self.assertEqual(r_ent.returncode, 0, r_ent.stderr)
+            with open(os.path.join(d, "trader", "entry.json"), encoding="utf-8") as fh:
+                ed = json.load(fh)
+            self.assertEqual(ed["setup"], "range")
+            self.assertEqual(ed["status"], "triggered")
+            self.assertEqual(ed["base_bars"], 12)
+            self.assertAlmostEqual(ed["base_high"], 1.09794, places=5)
+            self.assertAlmostEqual(ed["base_low"], 1.09709, places=5)
+
+        # 2. Short range trigger on 2026-11-26 10:00 ET (09:50 bar closes 09:55)
+        r_short = self._run_cli(
+            "trader-entry", "entry.py",
+            ["check", "EURUSD", "--setup", "range", "--side", "sell",
+             "--offline", EURUSD_GZ, "--now", "2026-11-26 10:00", "--json"],
+            {"market": "fx", "allow_short": True},
+        )
+        self.assertEqual(r_short.returncode, 0, r_short.stderr)
+        ds = json.loads(r_short.stdout)
+        self.assertEqual(ds["status"], "triggered")
+        self.assertEqual(ds["side"], "sell")
+        self.assertEqual(ds["trigger"]["bar_start"], "09:50")
+
+        # 3. Base across 17:00 ET rollover is refused (17:30 ET has only 6 bars, < 12)
+        r_roll = self._run_cli(
+            "trader-entry", "entry.py",
+            ["check", "EURUSD", "--setup", "range", "--offline", EURUSD_GZ, "--now", "2026-11-26 17:30", "--json"],
+            {"market": "fx", "allow_short": True},
+        )
+        self.assertEqual(r_roll.returncode, 1)
+        dr = json.loads(r_roll.stdout)
+        self.assertEqual(dr["status"], "waiting")
+        self.assertEqual(dr["phase"], "forming")
+
 
 class FxPipelineTest(unittest.TestCase):
     def setUp(self):

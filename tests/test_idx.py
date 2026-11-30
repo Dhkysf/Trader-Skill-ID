@@ -199,6 +199,27 @@ class IdxEntryTest(unittest.TestCase):
             code = entry.main(argv)
         return code, out.getvalue(), err.getvalue()
 
+    def test_range_bbca_waits_after_lunch_and_triggers_in_session2(self):
+        # 13:55 WIB on 2026-11-26 is 25 min after 13:30 open (5 bars < 12): cannot cross lunch break
+        code, out, _ = self.run_entry([
+            "check", "BBCA", "--setup", "range", "--config", self.cfg, "--offline", BBCA_5M,
+            "--now", "2026-11-26 13:55", "--json",
+        ])
+        self.assertEqual(code, 1)
+        r = json.loads(out)
+        self.assertEqual((r["status"], r["phase"]), ("waiting", "forming"))
+
+        # Friday 2026-11-20 15:25 WIB: 15:20 bar closes at 5625 above 12-bar base 5550-5600
+        code2, out2, _ = self.run_entry([
+            "check", "BBCA", "--setup", "range", "--config", self.cfg, "--offline", BBCA_5M,
+            "--now", "2026-11-20 15:25", "--json",
+        ])
+        self.assertEqual(code2, 0)
+        r2 = json.loads(out2)
+        self.assertEqual(r2["status"], "triggered")
+        self.assertEqual(r2["trigger"]["bar_start"], "15:20")
+        self.assertEqual((r2["base_low"], r2["base_high"], r2["base_bars"]), (5550.0, 5600.0, 12))
+
     def test_friday_session1_and_lunch_break_on_bbca(self):
         # 11:25 on Friday 2026-11-20 is still session 1
         code, out, err = self.run_entry([

@@ -10,7 +10,7 @@ description: >-
   entry", "kapan masuk", "pantau BBCA", "sinyal entry", "sudah breakout", or
   after /trader-scanner and /trader-news, before /trader-exit.
 metadata:
-  argument-hint: "[TICKER] [--setup orb|level] [--interval 5m|1m] [--side buy|sell]"
+  argument-hint: "[TICKER] [--setup orb|level|range] [--interval 5m|1m] [--side buy|sell]"
 ---
 
 # trader-entry
@@ -33,6 +33,7 @@ python "<skill-dir>/entry.py" check BBCA --setup level --level 9900
 python "<skill-dir>/entry.py" check BBCA --interval 1m --min-volume-x 1.5
 python "<skill-dir>/entry.py" watch BBCA --until 15:30    # one line per closed bar, stops on the trigger
 python "<skill-dir>/entry.py" check EURUSD --side sell --session london
+python "<skill-dir>/entry.py" check EURUSD --setup range --bars 12 --write
 python "<skill-dir>/entry.py" watchlist                   # every hit in trader/watchlist.json
 ```
 
@@ -57,6 +58,7 @@ day bar by bar without waiting.
   09:00, 09:05 and 09:10 WIB five-minute bars, or fifteen 1-minute bars. The
   level to beat is the range high.
 - **Level.** A price you give, like a 20-day high from `/trader-scanner`.
+- **Rolling range (`range`).** Use any time mid-session (e.g. FX between London 15:00 WIB and New York 20:00 WIB in winter, or IDX afternoon 13:30-15:50 WIB). The base is the last `--bars` (default 12, min 6) closed 5-minute bars in the current continuous session, filtered by `--min-range` / `--max-range` (FX 8-40 pips, IDX 0.5-3.0%). Exit stop rules and timemachine for `range` are out of scope (next task).
 - **The trigger** is the first completed bar after the range that CLOSES
   above the level. A wick above is not a trigger. A close exactly at the
   level is not above it.

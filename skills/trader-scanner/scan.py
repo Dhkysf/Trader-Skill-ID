@@ -77,6 +77,8 @@ PAUSE = 0.3         # seconds between requests: be polite to free endpoints
 BACKOFF = 5.0       # seconds to wait before the one retry after a 429
 SLEEP = time.sleep  # tests swap this out
 BAR_MIN = 5
+RANGE_BARS_DEFAULT = 12
+RANGE_BARS_MIN = 6
 MAX_CONFIRM = 200   # stage-2 v8 charts per orb scan, most traded first
 MIN_DAILY_BARS = 30
 DEFAULT_UNIVERSE = "trader/universe.txt"
@@ -703,6 +705,163 @@ def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_volume
     return hits, counts, failed
 
 
+# ---------------------------------------------------------------- rolling range breakout
+
+def _range_defaults(p):
+    return (8.0, 40.0) if market.is_fx(p) else (0.5, 3.0)
+
+
+def range_session_bars(series, win, cutoff, p=None):
+    """5-minute bars strictly inside continuous session `win` = (so, sc) and closed by `cutoff`."""
+    prof = p or _IDX
+    so, sc = win
+    out = {}
+    hs, ls = series.get("h"), series.get("l")
+    v = series.get("v")
+    for i, ts in enumerate(series["t"]):
+        c = series["c"][i]
+        if c is None:
+            continue
+        lt = ts_to_local(ts, prof)
+        if lt.second or lt.minute % BAR_MIN or not (so <= lt < sc):
+            continue
+        if lt + datetime.timedelta(minutes=BAR_MIN) > cutoff:
+            continue
+        out[lt] = {"start": lt, "c": float(c),
+                   "h": None if not hs or hs[i] is None else float(hs[i]),
+                   "l": None if not ls or ls[i] is None else float(ls[i]),
+                   "v": (v[i] or 0) if v else 0}
+    return [out[k] for k in sorted(out)]
+
+
+def range_window(now_utc, at, n_bars, until, explicit_day=None, p=None):
+    """-> (day, cutoff naive local, win (so, sc)) or raise ScanError."""
+    prof = p or _IDX
+    tz = _tz_label(prof)
+    now = market.to_local(prof, now_utc)
+    day = explicit_day or now.date()
+    if n_bars < RANGE_BARS_MIN:
+        raise ScanError("--bars must be at least %d (12 = 1 hour on 5-minute bars)" % RANGE_BARS_MIN)
+    if at is not None:
+        cutoff = datetime.datetime.combine(day, at)
+        if explicit_day is None and cutoff > now + datetime.timedelta(seconds=59):
+            raise ScanError("--at %s is later than now (%s %s)." % (at.strftime("%H:%M"), clock_label(now), tz))
+    else:
+        cutoff = now.replace(second=0, microsecond=0)
+    win = market.active_session_window(prof, cutoff)
+    if not win:
+        ok, why = trading_day(day, prof)
+        if not ok:
+            raise ScanError("No session on %s (%s): the market is closed." % (day_label(day), why))
+        raise ScanError("No active session at %s %s on %s (outside trading hours or lunch break)."
+                        % (clock_label(cutoff), tz, day_label(day)))
+    if until is not None and cutoff.time() > until:
+        raise ScanError("It is %s %s, after %s, your last time for new entries (no_entries_after)."
+                        % (clock_label(cutoff), tz, until.strftime("%H:%M")))
+    return day, cutoff, win
+
+
+def range_candidate(bars, n_bars, allow_short=False):
+    """Stage 1, closes only: some bar after at least `n_bars` closed at/above prior N-bar max close."""
+    if len(bars) <= n_bars:
+        return False
+    for k in range(n_bars, len(bars)):
+        base = bars[k - n_bars:k]
+        if bars[k]["c"] >= max(b["c"] for b in base):
+            return True
+        if allow_short and bars[k]["c"] <= min(b["c"] for b in base):
+            return True
+    return False
+
+
+def range_hit(bars, n_bars, min_range, max_range, p=None, symbol=None, allow_short=False, dec=2):
+    """Stage 2, real highs and lows: most recent completed bar closing beyond its preceding N-bar base."""
+    if len(bars) <= n_bars:
+        return None
+    step = datetime.timedelta(minutes=BAR_MIN)
+    span = datetime.timedelta(minutes=(n_bars - 1) * BAR_MIN)
+    prof = p or _IDX
+    is_fx = market.is_fx(prof)
+    pip = float(market.pip_size(prof, symbol)) if is_fx else None
+    for k in range(len(bars) - 1, n_bars - 1, -1):
+        b = bars[k]
+        base = bars[k - n_bars:k]
+        if base[-1]["start"] - base[0]["start"] != span or b["start"] - base[-1]["start"] != step:
+            continue
+        if any(x["h"] is None or x["l"] is None for x in base):
+            continue
+        bh = max(x["h"] for x in base)
+        bl = min(x["l"] for x in base)
+        height = ((bh - bl) / pip) if is_fx else (((bh - bl) / bl * 100.0) if bl > 0 else 0.0)
+        if not (min_range <= height <= max_range):
+            continue
+        closes_at = b["start"] + step
+        if b["c"] > bh:
+            return {"side": "buy", "price": round(b["c"], dec), "at": clock_label(closes_at),
+                    "bar_start": b["start"].strftime("%H:%M"), "bar_index": k,
+                    "base_high": round(bh, dec), "base_low": round(bl, dec),
+                    "base_bars": n_bars, "base_height": round(height, 2),
+                    "pct_over": round((b["c"] / bh - 1) * 100, 2), "_t": closes_at}
+        if allow_short and b["c"] < bl:
+            return {"side": "sell", "price": round(b["c"], dec), "at": clock_label(closes_at),
+                    "bar_start": b["start"].strftime("%H:%M"), "bar_index": k,
+                    "base_high": round(bh, dec), "base_low": round(bl, dec),
+                    "base_bars": n_bars, "base_height": round(height, 2),
+                    "pct_over": round((1 - b["c"] / bl) * 100, 2), "_t": closes_at}
+    return None
+
+
+def scan_range(stage1, symbols, win, cutoff, n_bars, min_range, max_range, min_price=0.0, min_volume=0,
+               confirm=None, max_confirm=None, p=None, allow_short=False):
+    """Two-stage rolling range breakout scan inside continuous session `win`."""
+    counts = {"requested": len(symbols), "fetched": 0, "unusable": 0, "illiquid": 0, "scanned": 0,
+              "candidates": 0, "confirmed": 0, "unconfirmed": 0}
+    hits, failed, cands = [], {}, []
+    for sym in symbols:
+        s = stage1.get(sym)
+        if not s:
+            continue
+        counts["fetched"] += 1
+        bars = range_session_bars(s, win, cutoff, p=p)
+        if len(bars) <= n_bars:
+            counts["unusable"] += 1
+            continue
+        vol = sum(b["v"] for b in bars) if s.get("v") else (s.get("meta") or {}).get("regularMarketVolume") or 0
+        if bars[-1]["c"] < min_price or vol < min_volume:
+            counts["illiquid"] += 1
+            continue
+        counts["scanned"] += 1
+        if range_candidate(bars, n_bars, allow_short=allow_short):
+            cands.append((sym, bars, bars[-1]["c"] * vol))
+    counts["candidates"] = len(cands)
+    if confirm is not None and max_confirm and len(cands) > max_confirm:
+        cands.sort(key=lambda x: -x[2])
+        counts["unconfirmed"] = len(cands) - max_confirm
+        cands = cands[:max_confirm]
+    for sym, bars, _ in cands:
+        full = bars
+        if confirm is not None:
+            try:
+                s2 = confirm(sym)
+            except ScanError as e:
+                failed[sym] = str(e)
+                continue
+            full = range_session_bars(s2, win, cutoff, p=p)
+            if len(full) <= n_bars:
+                failed[sym] = "the v8 chart has too few bars in this session"
+                continue
+        counts["confirmed"] += 1
+        dec = market.price_decimals(p, sym) if (p and p.get("pairs")) else 2
+        h = range_hit(full, n_bars, min_range, max_range, p=p, symbol=sym, allow_short=allow_short, dec=dec)
+        if h:
+            hits.append(dict({"symbol": sym, "setups": ["range"]}, **h))
+    hits.sort(key=lambda x: (-x["_t"].timestamp(), x["symbol"]))
+    for h in hits:
+        del h["_t"]
+    counts["hits"] = len(hits)
+    return hits, counts, failed
+
+
 # ---------------------------------------------------------------- fetching
 
 def progress(a, msg):
@@ -1065,6 +1224,113 @@ def cmd_orb(a):
     return 0 if hits else 1
 
 
+def cmd_range(a):
+    t0 = time.time()
+    raw_cfg = read_config(a.config)
+    p = market.from_config(raw_cfg)
+    cfg, _ = market.merge_config(raw_cfg, {"no_entries_after": "15:30"}, p=p)
+    prof_min_price, _ = _profile_scan_defaults(p)
+    min_price = a.min_price if a.min_price is not None else prof_min_price
+    min_volume = a.min_volume if a.min_volume is not None else 0
+    def_min, def_max = _range_defaults(p)
+    min_range = a.min_range if a.min_range is not None else def_min
+    max_range = a.max_range if a.max_range is not None else def_max
+    if min_range < 0 or max_range < min_range:
+        raise ScanError("--min-range and --max-range must satisfy 0 <= min-range <= max-range")
+    tz = _tz_label(p)
+    now = _parse_now_in(a.now, p)
+    at = parse_hhmm(a.at) if a.at else None
+    until_raw = a.until if a.until is not None else cfg.get("no_entries_after")
+    until = parse_hhmm(until_raw, "--until") if until_raw else None
+    data = failed = None
+    explicit_day = None
+    offline_syms = None
+    if a.offline:
+        data, failed = load_offline(a.offline, p=p)
+        offline_syms = sorted(set(data) | set(failed))
+        if not a.now:
+            days = [ts_to_local(s["t"][-1], p).date() for s in data.values() if s["t"]]
+            if days:
+                explicit_day = max(days)
+                if at is None:
+                    raise ScanError("offline replay: give --at HH:MM or --now \"YYYY-MM-DD HH:MM\"")
+    day, cutoff, win = range_window(now, at, a.bars, until, explicit_day, p=p)
+    symbols = read_symbols(a, offline_syms, p=p)
+    confirm = None
+    if not a.offline:
+        today = market.to_local(p, parse_now(None)).date()
+        if (today - day).days > 6:
+            raise ScanError("Yahoo's free 5-minute history is short: replay %s with --offline" % day.isoformat())
+        rng = "1d" if (day == today and not market.is_fx(p)) else "5d"
+        progress(a, "Stage 1: 5-minute closes for %s symbols (%d spark requests)..."
+                 % ("{:,}".format(len(symbols)), (len(symbols) + SPARK_MAX - 1) // SPARK_MAX))
+        data, failed = fetch_spark(symbols, rng, "%dm" % BAR_MIN, a.pause, a, p=p)
+        done = []
+
+        def confirm(sym):
+            if a.pause:
+                SLEEP(a.pause)
+            done.append(sym)
+            if len(done) % 50 == 0:
+                progress(a, "  stage 2: %d v8 charts so far" % len(done))
+            return parse_chart(yahoo_get(chart_path(sym, rng, "%dm" % BAR_MIN, p)), sym)
+    allow_short = market.allows_short(p, cfg)
+    hits, counts, failed2 = scan_range(data, symbols, win, cutoff, a.bars, min_range, max_range,
+                                       min_price, min_volume, confirm, a.max_confirm, p=p, allow_short=allow_short)
+    failed = dict(failed or {})
+    failed.update(failed2)
+    nfailed = len([s for s in symbols if s in failed])
+    as_of = "%s %s %s" % (day.isoformat(), cutoff.strftime("%H:%M"), tz)
+    delay = _delay_line(p)
+    unit = "pips" if market.is_fx(p) else "%"
+    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "range",
+           "as_of": as_of, "universe": len(symbols), "scanned": counts["scanned"], "failed": nfailed,
+           "unconfirmed": counts["unconfirmed"], "source": "yahoo", "base_bars": a.bars,
+           "interval": "%dm" % BAR_MIN,
+           "filters": {"min_price": min_price, "min_volume": min_volume,
+                       "min_range": min_range, "max_range": max_range, "range_unit": unit},
+           "note": FX_NOTE if market.is_fx(p) else NOTE, "hits": hits}
+    if delay:
+        doc["delay_notice"] = delay
+    cal_note = market.calendar_note(p, market.to_local(p, now).date())
+    if cal_note:
+        doc["calendar_note"] = cal_note
+    if a.offline:
+        doc["offline"] = os.path.basename(a.offline.rstrip("/"))
+    if not a.no_write:
+        write_json(a.out, doc)
+    if a.json:
+        print(json.dumps(dict(doc, counts=counts, seconds=round(time.time() - t0, 1)), indent=2))
+        return 0 if hits else 1
+    print("Rolling range breakout scan, %s %s %s: %d-bar base (%g-%g %s), 5-minute bars, Yahoo."
+          % (day_label(day), clock_label(cutoff), tz, a.bars, min_range, max_range, unit))
+    print("Fetched %s of %s charts%s; %s usable%s; %s candidates, %s confirmed with real highs and lows."
+          % ("{:,}".format(counts["fetched"]), "{:,}".format(len(symbols)),
+             (" (%s failed or had no data)" % "{:,}".format(nfailed)) if nfailed else "",
+             "{:,}".format(counts["scanned"]),
+             (" (%s under the price / volume floor)" % "{:,}".format(counts["illiquid"])) if counts["illiquid"] else "",
+             "{:,}".format(counts["candidates"]), "{:,}".format(counts["confirmed"])))
+    if hits:
+        print("%d of %s charts broke out of their %d-bar base by %s:"
+              % (len(hits), "{:,}".format(counts["scanned"]), a.bars, clock_label(cutoff)))
+        for h in hits[:a.show]:
+            side_tag = "  " + h["side"].upper()
+            print("  %8s  %-6s%s %10s  base %s to %s (%g %s)  %+.2f%%" % (
+                h["at"], h["symbol"], side_tag, _fmt_price(h["price"], p, symbol=h["symbol"]),
+                _fmt_price(h["base_low"], p, symbol=h["symbol"]),
+                _fmt_price(h["base_high"], p, symbol=h["symbol"]), h["base_height"], unit, h["pct_over"]))
+    else:
+        print("No chart broke out of its %d-bar base by %s." % (a.bars, clock_label(cutoff)))
+    if not a.no_write:
+        print("Wrote %s (mode range, %d hit%s)." % (a.out, len(hits), "" if len(hits) == 1 else "s"))
+    if delay:
+        print(delay)
+    if cal_note:
+        print(cal_note)
+    print((FX_NOTE if market.is_fx(p) else NOTE) + " Next: pick one chart, then /trader-news TICKER and /trader-entry TICKER --setup range.")
+    return 0 if hits else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Chart Scanner (trader-scanner): daily setups and opening-range breakouts.")
     sub = ap.add_subparsers(dest="cmd")
@@ -1106,12 +1372,22 @@ def main(argv=None):
     p.add_argument("--at", help="cut the clock at this WIB time, HH:MM")
     p.add_argument("--until", help="no new entries after HH:MM (default: config no_entries_after, 15:30)")
     p.add_argument("--config", default="trader/config.json")
+    p = sub.add_parser("range", help="rolling N-bar range breakouts in the current session")
+    common(p)
+    p.add_argument("--bars", type=int, default=RANGE_BARS_DEFAULT, help="base length in 5m bars (default 12, min 6)")
+    p.add_argument("--min-range", type=float, default=None, help="min base height (pips for fx, %% for IDX)")
+    p.add_argument("--max-range", type=float, default=None, help="max base height (pips for fx, %% for IDX)")
+    p.add_argument("--max-confirm", type=int, default=MAX_CONFIRM,
+                   help="v8 charts to fetch in stage 2, most traded first (%d; 0 = all)" % MAX_CONFIRM)
+    p.add_argument("--at", help="cut the clock at this local time, HH:MM")
+    p.add_argument("--until", help="no new entries after HH:MM (default: config no_entries_after, 15:30)")
+    p.add_argument("--config", default="trader/config.json")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         return 1
     try:
-        return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb}[a.cmd](a)
+        return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb, "range": cmd_range}[a.cmd](a)
     except ScanError as e:
         print("scan.py: %s" % e, file=sys.stderr)
         return 1

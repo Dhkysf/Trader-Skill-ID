@@ -387,7 +387,8 @@ def early_cutoff(day, t, close_dt, open_t, std_close):
 
 
 def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=None,
-             min_volume_x=None, cfg=None, p=None, side="buy", session_name=None):
+             min_volume_x=None, cfg=None, p=None, side="buy", session_name=None,
+             base_bars=12, min_range=None, max_range=None):
     """Pure function: the setup's status at now_utc from one session's bars."""
     try:
         prof = p or market.from_config(cfg)
@@ -414,10 +415,15 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     step = INTERVALS[interval]
     if or_minutes <= 0 or (or_minutes * 60) % step:
         raise EntryError("--or-minutes must be a whole number of %s bars" % interval)
-    if setup not in ("orb", "level"):
-        raise EntryError("--setup is orb or level")
+    if setup not in ("orb", "level", "range"):
+        raise EntryError("--setup is orb, level, or range")
     if setup == "level" and level is None:
         raise EntryError("--setup level needs --level PRICE (for example a 20-day high)")
+    if setup == "range":
+        if interval != "5m":
+            raise EntryError("--setup range uses 5m bars")
+        if int(base_bars) < 6:
+            raise EntryError("--bars must be at least 6 (12 = 1 hour on 5-minute bars)")
     n_or = or_minutes * 60 // step
     local = market.to_local(prof, now_utc)
     day = local.date()
@@ -450,6 +456,18 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         orb_open = market.orb_session_open(prof, session_name or "london", day)
         windows = [(orb_open, tw[-1][1])]
         res["range_start"] = hm(orb_open.time())
+    elif setup == "range":
+        win = market.active_session_window(prof, local)
+        if win:
+            windows = [win]
+        else:
+            breaks_tw = [(tw[i][1], tw[i + 1][0]) for i in range(len(tw) - 1)]
+            for bs, be in breaks_tw:
+                if bs <= local < be:
+                    res.update(status="waiting", phase="lunch-break", next_session=hm(be),
+                               reason="market on lunch break, next session at %s" % hm(be))
+                    return res
+            windows = [tw[-1]] if local >= tw[-1][1] else [tw[0]]
     else:
         windows = tw
     open_dt, close_dt = windows[0][0], windows[-1][1]
@@ -504,6 +522,11 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
             _exchange(prof), short(open_dt),
             " and the %d-minute range is set at %s" % (or_minutes, short(or_end)) if setup == "orb" else ""))
         return res
+
+    if setup == "range":
+        return _eval_range(res, bars, pending, local, open_dt, close_dt, before, cutoff,
+                           breaks, break_min, break_buf, min_volume_x, prof, sym, pdec,
+                           is_short, dt, day, early, int(base_bars), min_range, max_range)
 
     or_bars = [b for b in bars if b["slot"] < n_or]
     avg_vol = (sum(b["v"] for b in or_bars) / float(len(or_bars))) if or_bars else None
@@ -600,6 +623,101 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     return res
 
 
+def _range_bounds(prof, min_range, max_range):
+    def_min, def_max = (8.0, 40.0) if market.is_fx(prof) else (0.5, 3.0)
+    lo = def_min if min_range is None else float(min_range)
+    hi = def_max if max_range is None else float(max_range)
+    if lo < 0 or hi < lo:
+        raise EntryError("--min-range and --max-range must satisfy 0 <= min-range <= max-range")
+    return lo, hi
+
+
+def _eval_range(res, bars, pending, local, open_dt, close_dt, before, cutoff,
+                breaks, break_min, break_buf, min_volume_x, prof, sym, pdec,
+                is_short, dt, day, early, base_bars, min_range, max_range):
+    lo_r, hi_r = _range_bounds(prof, min_range, max_range)
+    is_fx = market.is_fx(prof)
+    pip = float(market.pip_size(prof, sym)) if is_fx else None
+    base_end = open_dt + datetime.timedelta(minutes=base_bars * 5)
+    res["base_bars"] = base_bars
+    if len(bars) < base_bars:
+        res.update(status="waiting", phase="forming",
+                   reason="%d of %d base bars closed in this session; base is ready at %s"
+                   % (len(bars), base_bars, short(base_end)))
+        return res
+    trig, trig_bh, trig_bl, trig_avg_v = None, None, None, None
+    for k in range(len(bars) - 1, base_bars - 1, -1):
+        b = bars[k]
+        if b["end"] < before or b["end"] > cutoff:
+            continue
+        if break_min > 0 and any(bs - break_buf < b["end"] <= bs for bs, _ in breaks):
+            continue
+        base = bars[k - base_bars:k]
+        if b["slot"] - base[-1]["slot"] != 1 or base[-1]["slot"] - base[0]["slot"] != base_bars - 1:
+            continue
+        bh = max(x["h"] for x in base)
+        bl = min(x["l"] for x in base)
+        height = ((bh - bl) / pip) if is_fx else (((bh - bl) / bl * 100.0) if bl > 0 else 0.0)
+        if not (lo_r <= height <= hi_r):
+            continue
+        beyond = (b["c"] < bl) if is_short else (b["c"] > bh)
+        if not beyond:
+            continue
+        avg_v = sum(x["v"] for x in base) / float(base_bars)
+        vx = (b["v"] / avg_v) if avg_v else None
+        if min_volume_x and (vx is None or vx < min_volume_x):
+            continue
+        trig, trig_bh, trig_bl, trig_avg_v = b, bh, bl, avg_v
+        break
+
+    last = bars[-1]
+    if trig:
+        lvl = trig_bl if is_short else trig_bh
+        res["base_high"] = r2(trig_bh, pdec)
+        res["base_low"] = r2(trig_bl, pdec)
+        res["level"] = r2(lvl, pdec)
+        vx = (trig["v"] / trig_avg_v) if trig_avg_v else None
+        pct_over = 100.0 * (1 - trig["c"] / lvl) if is_short else 100.0 * (trig["c"] / lvl - 1)
+        res["last"] = {"bar_start": hm(last["et"]), "close": r2(last["c"], pdec),
+                       "vs_level_pct": r2(100.0 * (1 - last["c"] / lvl) if is_short else 100.0 * (last["c"] / lvl - 1))}
+        dir_w = "below" if is_short else "above"
+        range_w = "the base low" if is_short else "the base high"
+        res.update(status="triggered", phase="open" if local < close_dt else "after-close",
+                   reason="the %s bar closed %s %s" % (short(trig["et"]), dir_w, range_w))
+        res["trigger"] = {"time": ampm(trig["end"]), "close_time": hm(trig["end"]), "bar_start": hm(trig["et"]),
+                          "bar_index": trig["slot"], "price": r2(trig["c"], pdec), "close": trig["c"],
+                          "volume": trig["v"], "volume_x": r2(vx), "pct_over": r2(pct_over)}
+        res["minutes_since"] = int((local - trig["end"]).total_seconds() // 60)
+        if dt and utc_of(dt) < market.local_to_utc(prof, trig["end"]):
+            res["data_note"] = ("Yahoo's last trade is %s, before this bar closed: its close can still move a tick or two"
+                                % market.to_local(prof, utc_of(dt)).strftime("%H:%M:%S"))
+        return res
+
+    cur_base = bars[-base_bars:]
+    bh = max(x["h"] for x in cur_base)
+    bl = min(x["l"] for x in cur_base)
+    lvl = bl if is_short else bh
+    res["base_high"] = r2(bh, pdec)
+    res["base_low"] = r2(bl, pdec)
+    res["level"] = r2(lvl, pdec)
+    vs_pct = 100.0 * (1 - last["c"] / lvl) if is_short else 100.0 * (last["c"] / lvl - 1)
+    res["last"] = {"bar_start": hm(last["et"]), "close": r2(last["c"], pdec), "vs_level_pct": r2(vs_pct)}
+    what = "close %s %s %s" % ("below" if is_short else "above",
+                               "the base low" if is_short else "the base high", _px(lvl, prof, symbol=sym))
+    if local >= cutoff and not (pending and pending["end"] <= cutoff):
+        res.update(status="expired", phase="after-close" if local >= close_dt else "after-cutoff",
+                   reason="no %s by %s, the last time for a new entry%s" % (
+                       what, short(cutoff), " (early close today)" if early else ""))
+        return res
+    res["phase"] = "open"
+    gap = (last["c"] - lvl) if is_short else (lvl - last["c"])
+    res["reason"] = "last close %s (%s bar), %s %s %s (%+.2f%%)" % (
+        _px(last["c"], prof, symbol=sym), short(last["et"]), _px(abs(gap), prof, symbol=sym),
+        ("over" if is_short else "under") if gap >= 0 else ("under" if is_short else "over"),
+        ("the base low %s" if is_short else "the base high %s") % _px(lvl, prof, symbol=sym), vs_pct)
+    return res
+
+
 def public(res):
     """The result without the internal bar list, ready for JSON."""
     return {k: v for k, v in res.items() if not k.startswith("_")}
@@ -622,6 +740,10 @@ def entry_doc(res, now_utc):
         doc["range_start"] = res["range_start"]
     if res.get("prev_close") is not None:
         doc["prev_close"] = res["prev_close"]
+    if res.get("setup") == "range":
+        doc["base_high"] = res.get("base_high")
+        doc["base_low"] = res.get("base_low")
+        doc["base_bars"] = res.get("base_bars")
     return doc
 
 
@@ -644,6 +766,8 @@ SHORT = {"pre-open": "not open", "forming": "forming", "lunch-break": "lunch", "
 def setup_name(res, p=None):
     if res["setup"] == "orb":
         return "opening-range breakout (%d-minute range)" % res["or_minutes"]
+    if res["setup"] == "range":
+        return "rolling range breakout (%d-bar base)" % res.get("base_bars", 12)
     sym = res.get("symbol")
     dir_w = "below" if res.get("side") == "sell" else "above"
     return "close %s %s" % (dir_w, _px(res["level"], p, symbol=sym)) if res["level"] is not None else "close %s a level" % dir_w
@@ -669,13 +793,19 @@ def describe(res):
         out.append("Opening range %s-%s: high %s, low %s (%d of %d bars%s)." % (
             short(start), short(end), _px(orr["high"], p, symbol=res["symbol"]), _px(orr["low"], p, symbol=res["symbol"]), orr["bars"], orr["of"],
             "" if orr["complete"] else ", still forming"))
+    elif res.get("setup") == "range" and res.get("base_high") is not None:
+        out.append("Base (%d bars): high %s, low %s." % (
+            res.get("base_bars", 12), _px(res["base_high"], p, symbol=res["symbol"]),
+            _px(res["base_low"], p, symbol=res["symbol"])))
     label = PHASE_LABEL.get(res["phase"]) or LABEL.get(res["status"], res["status"].upper())
     t = res.get("trigger")
     if t:
         delay_note = ("; data about %d min late" % delay_min) if delay_min > 0 else ""
         is_short = res.get("side") == "sell"
         dir_w = "below" if is_short else "above"
-        lvl_w = ("the range low" if is_short else "the range high") if res["setup"] == "orb" else "the level"
+        lvl_w = (("the range low" if is_short else "the range high") if res["setup"] == "orb"
+                 else ("the base low" if is_short else "the base high") if res["setup"] == "range"
+                 else "the level")
         out.append("TRIGGERED %s at %s: the %s bar (bar %d%s) closed %s %s %s (%+.2f%%%s)." % (
             t["time"], _px(t["price"], p, symbol=res["symbol"]), short(datetime.datetime.strptime(t["bar_start"], "%H:%M")),
             t["bar_index"], delay_note, dir_w, lvl_w, _px(res["level"], p, symbol=res["symbol"]), t["pct_over"],
@@ -901,12 +1031,17 @@ def _opts(a, cfg):
         side = "buy"
     if a.setup == "orb" and a.level is not None:
         raise EntryError("--level is for --setup level (an orb's level is its range high)")
+    if a.setup == "range" and a.level is not None:
+        raise EntryError("--level is for --setup level (a range's level is its rolling base)")
+    if a.bars < 6:
+        raise EntryError("--bars must be at least 6 (12 = 1 hour on 5-minute bars)")
     if a.min_volume_x is not None and a.min_volume_x <= 0:
         raise EntryError("--min-volume-x must be above 0")
     if a.level is not None and a.level <= 0:
         raise EntryError("--level must be a price above 0")
     opts = {"setup": a.setup, "or_minutes": a.or_minutes, "interval": a.interval, "level": a.level,
-            "min_volume_x": a.min_volume_x, "cfg": cfg, "side": side}
+            "min_volume_x": a.min_volume_x, "cfg": cfg, "side": side,
+            "base_bars": a.bars, "min_range": a.min_range, "max_range": a.max_range}
     if getattr(a, "session", None):
         opts["session_name"] = a.session
     return opts
@@ -1041,8 +1176,11 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
 
     def common(p):
-        p.add_argument("--setup", choices=["orb", "level"], default="orb")
+        p.add_argument("--setup", choices=["orb", "level", "range"], default="orb")
         p.add_argument("--or-minutes", type=int, default=15, help="opening range length (default 15)")
+        p.add_argument("--bars", type=int, default=12, help="base length in 5m bars for --setup range (default 12, min 6)")
+        p.add_argument("--min-range", type=float, default=None, help="min base height (pips for fx, %% for IDX)")
+        p.add_argument("--max-range", type=float, default=None, help="max base height (pips for fx, %% for IDX)")
         p.add_argument("--interval", choices=["5m", "1m"], default="5m")
         p.add_argument("--level", type=float, help="the price to close above (--setup level)")
         p.add_argument("--min-volume-x", type=float, help="trigger bar volume vs the range bars' average")
