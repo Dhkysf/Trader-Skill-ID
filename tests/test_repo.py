@@ -1,6 +1,9 @@
 import json
 import os
 import re
+import subprocess
+import sys
+import tempfile
 import unittest
 
 from _load import ROOT
@@ -42,7 +45,7 @@ class Repo(unittest.TestCase):
     def test_root_matches_the_reel(self):
         root = sorted(d for d in os.listdir(ROOT) if not d.startswith(".git") and d not in IGNORED_ROOT)
         self.assertEqual(root, sorted([".antigravity-plugin", "AGENTS.md", "CHANGELOG.md", "LICENSE",
-                                       "README.en.md", "README.md", "check.bat", "skills", "tests"]))
+                                       "README.en.md", "README.md", "check.bat", "install.py", "skills", "tests"]))
 
     def test_frontmatter_name_and_description(self):
         for s in SKILLS:
@@ -127,21 +130,24 @@ class Repo(unittest.TestCase):
 
     def test_every_tool_runs_on_python_3_8(self):
         # no 3.9+ only modules or syntax in the tools (the README promises 3.8)
+        py_files = [os.path.join(ROOT, "install.py")]
         for s in SKILLS:
             folder = os.path.join(ROOT, "skills", s)
             for f in os.listdir(folder):
-                if not f.endswith(".py"):
-                    continue
-                with open(os.path.join(folder, f), encoding="utf-8") as fh:
-                    src = fh.read()
-                for bad in ("import zoneinfo", "from zoneinfo", ".removeprefix(", ".removesuffix(",
-                            "match ", "list[", "dict[", "tuple["):
-                    if bad == "match ":
-                        self.assertNotRegex(src, r"(?m)^\s+match \w+.*:$", "%s/%s" % (s, f))
-                    elif bad.endswith("["):
-                        self.assertNotRegex(src, r"(?<![\w.])%s" % re.escape(bad), "%s/%s" % (s, f))
-                    else:
-                        self.assertNotIn(bad, src, "%s/%s" % (s, f))
+                if f.endswith(".py"):
+                    py_files.append(os.path.join(folder, f))
+        for path in py_files:
+            with open(path, encoding="utf-8") as fh:
+                src = fh.read()
+            rel = os.path.relpath(path, ROOT)
+            for bad in ("import zoneinfo", "from zoneinfo", ".removeprefix(", ".removesuffix(",
+                        "match ", "list[", "dict[", "tuple["):
+                if bad == "match ":
+                    self.assertNotRegex(src, r"(?m)^\s+match \w+.*:$", rel)
+                elif bad.endswith("["):
+                    self.assertNotRegex(src, r"(?<![\w.])%s" % re.escape(bad), rel)
+                else:
+                    self.assertNotIn(bad, src, rel)
 
     def test_day_trading_limits_ship_in_the_example_config(self):
         with open(os.path.join(ROOT, "skills", "trader-budget", "config.example.json")) as fh:
@@ -171,6 +177,69 @@ class Repo(unittest.TestCase):
             cfg = json.load(fh)
         self.assertIs(cfg["paper"], True)
         self.assertIs(cfg.get("allow_options", False), False)
+
+    def test_install_py_for_each_agent_and_sibling_import(self):
+        installer = os.path.join(ROOT, "install.py")
+        expected_dirs = {
+            "agents": os.path.join(".agents", "skills"),
+            "claude": os.path.join(".claude", "skills"),
+            "hermes": os.path.join(".agents", "skills"),
+            "antigravity": os.path.join(".agents", "skills"),
+        }
+        with tempfile.TemporaryDirectory() as outer_cwd:
+            for agent, rel_dir in expected_dirs.items():
+                with tempfile.TemporaryDirectory() as dest:
+                    r = subprocess.run(
+                        [sys.executable, installer, "--agent", agent, "--dest", dest],
+                        cwd=outer_cwd, capture_output=True, text=True
+                    )
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    target = os.path.join(dest, rel_dir)
+                    for s in SKILLS:
+                        self.assertTrue(os.path.isfile(os.path.join(target, s, "SKILL.md")), (agent, s))
+                    for script in (os.path.join("trader-scanner", "scan.py"),
+                                   os.path.join("trader-entry", "entry.py")):
+                        hr = subprocess.run(
+                            [sys.executable, os.path.join(target, script), "--help"],
+                            cwd=outer_cwd, capture_output=True, text=True
+                        )
+                        self.assertEqual(hr.returncode, 0, (agent, script, hr.stderr))
+
+                    r2 = subprocess.run(
+                        [sys.executable, installer, "--agent", agent, "--dest", dest],
+                        cwd=outer_cwd, capture_output=True, text=True
+                    )
+                    self.assertNotEqual(r2.returncode, 0)
+                    self.assertIn("--force", r2.stderr)
+
+    def test_install_py_force_cleans_old_trader_and_preserves_user_files(self):
+        installer = os.path.join(ROOT, "install.py")
+        with tempfile.TemporaryDirectory() as dest:
+            skills_dir = os.path.join(dest, ".agents", "skills")
+            os.makedirs(os.path.join(skills_dir, "trader-pelosi"), exist_ok=True)
+            with open(os.path.join(skills_dir, "trader-pelosi", "SKILL.md"), "w", encoding="utf-8") as fh:
+                fh.write("old\n")
+            os.makedirs(os.path.join(skills_dir, "other-skill"), exist_ok=True)
+            with open(os.path.join(skills_dir, "other-skill", "SKILL.md"), "w", encoding="utf-8") as fh:
+                fh.write("keep me\n")
+            os.makedirs(os.path.join(dest, "trader"), exist_ok=True)
+            cfg_path = os.path.join(dest, "trader", "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                fh.write('{"budget": 12345678}\n')
+
+            r = subprocess.run(
+                [sys.executable, installer, "--agent", "agents", "--dest", dest, "--force"],
+                cwd=ROOT, capture_output=True, text=True
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("trader-pelosi", r.stdout)
+            self.assertFalse(os.path.exists(os.path.join(skills_dir, "trader-pelosi")))
+            with open(os.path.join(skills_dir, "other-skill", "SKILL.md"), encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "keep me\n")
+            with open(cfg_path, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), '{"budget": 12345678}\n')
+            for s in SKILLS:
+                self.assertTrue(os.path.isfile(os.path.join(skills_dir, s, "SKILL.md")), s)
 
 
 if __name__ == "__main__":
