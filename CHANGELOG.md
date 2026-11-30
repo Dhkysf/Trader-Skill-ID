@@ -9,9 +9,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `install.py` (Python 3.8+ stdlib) to install all `trader-*` skills including `trader-core` into `.agents/skills/`, `.claude/skills/`, `~/.hermes/skills/trading/`, or `~/.gemini/config/skills/` with `--force` cleanup.
 - Claude Code plugin and marketplace manifests (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
 - `Agent notes` and live-data reminder across `SKILL.md` files, multi-agent install table and `data\daftar-saham.csv` steps in `README.md` and `README.en.md`, and Agent Skills spec + installer tests.
+- Rolling range breakout setup (`--setup range`) in `trader-scanner` and `trader-entry`, plus fresh vs. stale trigger labels (`--fresh`).
+- Range (`range-low`, `range-high`, `range-mid`) and ATR (`atr`, `atr:K`) stop rules in `trader-exit`, plus range setup replays in `trader-timemachine`.
 
 ### Changed
 - Made all `SKILL.md` files agent-neutral and moved `argument-hint` into `metadata` for strict `skills-ref` compliance.
+- `trader-exit` refuses stale `entry.json` triggers, `trader-entry` omits the `/trader-exit` next-step line on stale triggers, and FX `range` hits display pips beyond the base instead of `+0.00%`.
+
+### Fixed
+- `trader-timemachine` accepts forex ORB plans (`cf1cc80`).
 
 ## [0.1.0] - 2026-11-27
 
