@@ -54,9 +54,12 @@ Other flags: `--flat-by 15:45`, `--json`, `--now "2026-11-23 09:35"` (WIB),
 | --- | --- |
 | `or-mid` | the opening-range midpoint (the default for an opening-range breakout) |
 | `or-low` | the opening-range low: wider, so fewer shares for the same max loss |
+| `range-low` | the rolling base low (default for a long `range` breakout) |
+| `range-high` | the rolling base high (default for a short `range` breakout) |
+| `range-mid` | the rolling base midpoint |
 | `price:X` | your price |
 | `pct:X` | X percent under the entry |
-| `atr:K` | K times the 14-bar ATR under the entry, on the session's bars up to the entry bar. With fewer than 14 bars by then it averages all of them and says so |
+| `atr` / `atr:K` | K times (default 1) the 14-bar ATR under/above the entry, on the session's bars up to the entry bar. With fewer than 14 bars by then it averages all of them and says so |
 
 A level setup has no opening range to lean on, so it needs a stop you name.
 
@@ -105,6 +108,19 @@ Exit plan: BBCA long, Mon 2026-11-23, opening-range breakout on 5-minute bars
 
 The default 2R target would be 9.875 + 2 x 100 = Rp 10.075. trader-budget then
 sizes it in 100-share lots within your max loss per trade.
+
+### Range trade example (WIB)
+
+EURUSD, Thursday 2026-11-26 at 22:30 WIB (10:30 ET). A 12-bar rolling range
+breaks down below the base low `1.05480`: entry `1.05468` (sell), default stop
+`range-high` at `1.05640`, target `2R`:
+
+```bash
+python "<skill-dir>/exit.py" plan --from trader/entry.json --write
+python "<skill-dir>/exit.py" plan --from trader/entry.json --stop atr:1.5 --write
+```
+
+More setups beyond `orb`, `range`, and `level` are out of scope.
 
 ## Rules
 

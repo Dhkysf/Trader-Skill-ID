@@ -610,6 +610,73 @@ class FxPipelineTest(unittest.TestCase):
             tm_min = tm_mod.parse_clock(tr["time"], "t", p=self.fx)
             self.assertGreaterEqual(tm_min, earliest_min)
 
+    def test_fx_exit_range_and_atr_stops(self):
+        def _cli(script, args, cwd):
+            return subprocess.run([sys.executable, os.path.join(ROOT, script)] + args, cwd=cwd, capture_output=True, text=True)
+        with tempfile.TemporaryDirectory() as d:
+            cfg = os.path.join(d, "config.json")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                json.dump({"market": "fx", "paper": True, "allow_short": True}, fh)
+            # USDJPY atr:1.5 with 3 decimals
+            usdjpy_gz = os.path.join(FX_DIR, "USDJPY=X-5m-60d-2026-11-27.json.gz")
+            r_jpy = _cli(
+                "skills/trader-exit/exit.py",
+                ["plan", "--config", cfg, "--symbol", "USDJPY", "--entry", "151.500",
+                 "--stop", "atr:1.5", "--offline", usdjpy_gz, "--date", "2026-11-26",
+                 "--time", "03:30", "--now", "2026-11-26 03:30", "--json"],
+                cwd=d,
+            )
+            self.assertEqual(r_jpy.returncode, 0, r_jpy.stderr)
+            plan_jpy = json.loads(r_jpy.stdout)
+            self.assertEqual(plan_jpy["stop_rule"], "atr")
+            self.assertEqual(plan_jpy["atr_bars"], 14)
+            self.assertEqual(plan_jpy["atr_mult"], 1.5)
+            self.assertEqual(round(plan_jpy["stop"], 3), plan_jpy["stop"])
+            self.assertEqual(round(plan_jpy["target"], 3), plan_jpy["target"])
+
+            # FX ATR with < 14 bars today emits warning
+            r_early = _cli(
+                "skills/trader-exit/exit.py",
+                ["plan", "--config", cfg, "--symbol", "USDJPY", "--entry", "151.500",
+                 "--stop", "atr:5", "--offline", usdjpy_gz, "--date", "2026-11-26",
+                 "--entry-bar", "3", "--now", "2026-11-26 17:20", "--json"],
+                cwd=d,
+            )
+            self.assertEqual(r_early.returncode, 0, r_early.stderr)
+            plan_early = json.loads(r_early.stdout)
+            self.assertLess(plan_early["atr_bars"], 14)
+            self.assertTrue(any("fewer than 14" in w and "consider range-low/high" in w for w in plan_early["warnings"]))
+
+            # range-low, range-high, range-mid, and defaults
+            entry_path = os.path.join(d, "entry.json")
+            with open(entry_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "symbol": "EURUSD", "side": "buy", "setup": "range", "status": "triggered",
+                    "date": "2026-11-26", "time": "10:30 AM", "bar_index": 209,
+                    "price": 1.05700, "base_high": 1.05680, "base_low": 1.05500, "base_bars": 12,
+                }, fh)
+            r_def_buy = _cli("skills/trader-exit/exit.py", ["plan", "--config", cfg, "--from", entry_path, "--now", "2026-11-26 10:30", "--json"], cwd=d)
+            self.assertEqual(r_def_buy.returncode, 0, r_def_buy.stderr)
+            p_buy = json.loads(r_def_buy.stdout)
+            self.assertEqual(p_buy["stop_rule"], "range_low")
+            self.assertEqual(p_buy["stop"], 1.055)
+
+            r_mid = _cli("skills/trader-exit/exit.py", ["plan", "--config", cfg, "--from", entry_path, "--stop", "range-mid", "--now", "2026-11-26 10:30", "--json"], cwd=d)
+            self.assertEqual(r_mid.returncode, 0, r_mid.stderr)
+            self.assertEqual(json.loads(r_mid.stdout)["stop"], 1.0559)
+
+            with open(entry_path, "w", encoding="utf-8") as fh:
+                json.dump({
+                    "symbol": "EURUSD", "side": "sell", "setup": "range", "status": "triggered",
+                    "date": "2026-11-26", "time": "10:30 AM", "bar_index": 209,
+                    "price": 1.05480, "base_high": 1.05680, "base_low": 1.05500, "base_bars": 12,
+                }, fh)
+            r_def_sell = _cli("skills/trader-exit/exit.py", ["plan", "--config", cfg, "--from", entry_path, "--now", "2026-11-26 10:30", "--json"], cwd=d)
+            self.assertEqual(r_def_sell.returncode, 0, r_def_sell.stderr)
+            p_sell = json.loads(r_def_sell.stdout)
+            self.assertEqual(p_sell["stop_rule"], "range_high")
+            self.assertEqual(p_sell["stop"], 1.0568)
+
 
 if __name__ == "__main__":
     unittest.main()

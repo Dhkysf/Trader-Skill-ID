@@ -187,9 +187,17 @@ def parse_stop(text):
         return "or_low", None
     if t in ("or-high", "or_high", "high"):
         return "or_high", None
+    if t in ("range-low", "range_low"):
+        return "range_low", None
+    if t in ("range-high", "range_high"):
+        return "range_high", None
+    if t in ("range-mid", "range_mid"):
+        return "range_mid", None
+    if t == "atr":
+        return "atr", Decimal("1")
     m = re.match(r"^(price|pct|atr):\s*(?:\$|idr\s*|rp\.?\s*)?([0-9][0-9,]*\.?[0-9]*)$", t)
     if not m:
-        raise PlanError("--stop is or-mid, or-low, price:X, pct:X or atr:K (got %r)" % text)
+        raise PlanError("--stop is or-mid, or-low, range-low, range-high, range-mid, price:X, pct:X, atr or atr:K (got %r)" % text)
     kind, val = m.group(1), D(m.group(2), "--stop")
     if val <= 0:
         raise PlanError("--stop %s needs a number above 0" % kind)
@@ -229,7 +237,7 @@ def _tick_below(p, x):
 
 
 def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=None, or_low=None,
-            atr=None, atr_bars=None, p=None, side="buy", symbol=None):
+            atr=None, atr_bars=None, p=None, side="buy", symbol=None, base_high=None, base_low=None):
     """The stop, the target and the risk, in exact ticks. Raises PlanError with the reason."""
     prof = p or _IDX
     is_short = str(side or "buy").lower() in ("sell", "short")
@@ -252,6 +260,21 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
             raw, label = oh, "opening-range high"
         else:
             raw, label = ol, "opening-range low"
+    elif stop_rule in ("range_low", "range_high", "range_mid"):
+        if base_high is None or base_low is None:
+            raise PlanError("a %s stop needs the base high and low from trader-entry" % stop_rule.replace("_", "-"))
+        bh = market.round_tick(prof, D(base_high, "base_high"), "nearest", symbol=symbol)
+        bl = market.round_tick(prof, D(base_low, "base_low"), "nearest", symbol=symbol)
+        if bh <= bl:
+            raise PlanError("the base high %s must be above its low %s" % (_money(bh, prof, symbol=symbol), _money(bl, prof, symbol=symbol)))
+        if stop_rule == "range_mid":
+            raw = (bh + bl) / 2
+            label = "base midpoint"
+            detail = "(%s + %s) / 2 = %s" % (_money(bh, prof, symbol=symbol), _money(bl, prof, symbol=symbol), _raw_money(raw, prof, symbol=symbol))
+        elif stop_rule == "range_high":
+            raw, label = bh, "base high"
+        else:
+            raw, label = bl, "base low"
     elif stop_rule == "price":
         raw, label = stop_param, "your price"
     elif stop_rule == "pct":
@@ -441,7 +464,7 @@ def load_chart(sym, interval, day, offline=None, p=None):
             raise PlanError("could not read %s: %s" % (path, e))
     else:
         back = (market.to_local(prof, utc_now()).date() - day).days
-        rng = "1d" if back <= 0 else "5d" if back <= 6 else "1mo" if back <= 28 else "60d"
+        rng = ("5d" if market.is_fx(prof) else "1d") if back <= 0 else "5d" if back <= 6 else "1mo" if back <= 28 else "60d"
         if interval == "1m" and back > 6:
             raise PlanError("Yahoo keeps 1-minute bars for about a week")
         text = yahoo_get("/v8/finance/chart/%s?range=%s&interval=%s" % (ysym, rng, interval))
@@ -488,10 +511,9 @@ def session_bars(chart, day, interval, upto_slot=None, now_utc=None, p=None):
     """Closed, on-grid bars of one session, oldest first (the live tick is dropped)."""
     prof = p or _IDX
     step = INTERVALS[interval]
-    sess = market.sessions(prof, day)
-    if not sess:
+    windows = market.trading_day_window(prof, day)
+    if not windows:
         return []
-    windows = [(datetime.datetime.combine(day, o), datetime.datetime.combine(day, c)) for o, c in sess]
     open_dt = windows[0][0]
     if now_utc is None and chart.get("data_time"):
         now_utc = utc_of(chart["data_time"])
@@ -501,7 +523,7 @@ def session_bars(chart, day, interval, upto_slot=None, now_utc=None, p=None):
         if b["t"] % step:
             continue
         et = market.to_local(prof, utc_of(b["t"]))
-        if et.date() != day or not any(so <= et < sc for so, sc in windows):
+        if not any(so <= et < sc for so, sc in windows):
             continue
         if local and et + datetime.timedelta(seconds=step) > local:
             continue
@@ -612,6 +634,7 @@ def gather(a, p=None, cfg=None):
         info = {"symbol": a.symbol.upper(), "side": side, "entry": a.entry, "setup": a.setup or ("orb" if a.or_high is not None else "level"),
                 "date": a.date, "entry_time": a.time, "entry_bar": a.entry_bar, "interval": a.interval or "5m",
                 "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes,
+                "base_high": None, "base_low": None, "base_bars": None,
                 "range_start": None,
                 "prev_close": getattr(a, "prev_close", None), "source": "flags"}
     else:
@@ -636,6 +659,7 @@ def gather(a, p=None, cfg=None):
                 "or_high": a.or_high if a.or_high is not None else orr.get("high"),
                 "or_low": a.or_low if a.or_low is not None else orr.get("low"),
                 "or_minutes": orr.get("minutes") or a.or_minutes,
+                "base_high": doc.get("base_high"), "base_low": doc.get("base_low"), "base_bars": doc.get("base_bars"),
                 "range_start": doc.get("range_start"),
                 "prev_close": getattr(a, "prev_close", None) if getattr(a, "prev_close", None) is not None else doc.get("prev_close"),
                 "source": path}
@@ -659,10 +683,13 @@ def build_plan(a, now_utc):
     side = info.get("side", "buy")
     stop_text = a.stop
     if not stop_text:
-        if info["setup"] != "orb":
+        if info["setup"] == "orb":
+            stop_text = "or-mid"
+        elif info["setup"] == "range":
+            stop_text = "range-high" if side == "sell" else "range-low"
+        else:
             raise PlanError("a %s setup has no opening-range stop to default to: give --stop price:X, pct:X or atr:K"
                             % info["setup"])
-        stop_text = "or-mid"
     stop_rule, stop_param = parse_stop(stop_text)
     target_rule, target_param = parse_target(a.target or "2R")
     day = None
@@ -688,7 +715,8 @@ def build_plan(a, now_utc):
                                 % (info["interval"], info["symbol"], day, len(bars)))
             atr, atr_n = atr_of(bars)
     c = compute(info["entry"], stop_rule, stop_param, target_rule, target_param, info["or_high"], info["or_low"],
-                atr, atr_n, p=p, side=side, symbol=info["symbol"])
+                atr, atr_n, p=p, side=side, symbol=info["symbol"],
+                base_high=info.get("base_high"), base_low=info.get("base_low"))
     flat_by, flat_note = resolve_flat_by(day, a.flat_by, cfg, entry_time, p=p)
     orr = None
     if info["or_high"] is not None and info["or_low"] is not None:
@@ -707,6 +735,10 @@ def build_plan(a, now_utc):
             "market": p["id"]}
     if info.get("range_start"):
         plan["range_start"] = info["range_start"]
+    if info.get("base_high") is not None and info.get("base_low") is not None:
+        plan["base_high"] = float(market.round_tick(p, D(info["base_high"]), "nearest", symbol=info["symbol"]))
+        plan["base_low"] = float(market.round_tick(p, D(info["base_low"]), "nearest", symbol=info["symbol"]))
+        plan["base_bars"] = int(info.get("base_bars") or 12)
     if prev_close is not None:
         pc = D(prev_close, "prev_close")
         if pc > 0:
@@ -718,9 +750,12 @@ def build_plan(a, now_utc):
         plan["risk_pips"] = float((c["risk"] / pip).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
         plan["target_pips"] = float((t_dist / pip).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
     if atr is not None:
-        plan["atr"] = round(atr, max(4, market.price_decimals(p)))
+        plan["atr"] = round(atr, max(4, market.price_decimals(p, symbol=info["symbol"])))
         plan["atr_bars"] = atr_n
+        plan["atr_mult"] = float(stop_param)
     warnings = []
+    if stop_rule == "atr" and market.is_fx(p) and atr_n is not None and atr_n < ATR_BARS:
+        warnings.append("ATR from only %d bars today (fewer than 14): the stop may be too tight; consider range-low/high or a price stop." % atr_n)
     if flat_note:
         warnings.append("Flat-by %s: %s." % (flat_by, flat_note))
     mrr = cfg.get("min_reward_risk")
@@ -750,7 +785,7 @@ def describe(plan, p=None):
     prof = p or (market.load(plan["market"]) if plan.get("market") else _IDX)
     day = datetime.date.fromisoformat(plan["date"])
     lvl_desc = "close below a level" if plan.get("side") == "sell" else "close above a level"
-    setup = {"orb": "opening-range breakout", "level": lvl_desc}.get(plan["setup"], plan["setup"])
+    setup = {"orb": "opening-range breakout", "range": "rolling range breakout", "level": lvl_desc}.get(plan["setup"], plan["setup"])
     e = D(plan["entry"])
     risk = D(plan["risk_per_share"])
     pct = (risk / e * 100).quantize(CENT, rounding=ROUND_HALF_UP)
@@ -841,14 +876,14 @@ def main(argv=None):
     p.add_argument("--or-high", type=float)
     p.add_argument("--or-low", type=float)
     p.add_argument("--or-minutes", type=int, default=15)
-    p.add_argument("--setup", choices=["orb", "level"])
+    p.add_argument("--setup", choices=["orb", "level", "range"])
     p.add_argument("--date", help="session date YYYY-MM-DD (default: the entry's, or today)")
     p.add_argument("--time", help="entry time, e.g. 10:15 AM")
     p.add_argument("--entry-bar", type=int)
     p.add_argument("--interval", choices=["5m", "1m"])
     p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"],
                    help="buy/long or sell/short (when market allows)")
-    p.add_argument("--stop", help="or-mid (orb default), or-low, price:X, pct:X, atr:K")
+    p.add_argument("--stop", help="or-mid (orb default), or-low, range-low/high/mid, price:X, pct:X, atr, atr:K")
     p.add_argument("--target", help="2R (default), 1R, 1.5R, price:X")
     p.add_argument("--flat-by", help="HH:MM market time (default: config flat_by, 15:45)")
     p.add_argument("--prev-close", type=float, help="previous close for ARA/ARB checks")
