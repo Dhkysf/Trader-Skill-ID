@@ -62,6 +62,32 @@ To configure your workspace, copy an example config to `trader\config.json`:
 - IDX: `skills\trader-budget\config.example.json`
 - Forex: `skills\trader-budget\config.fx.example.json`
 
+## Other agents
+
+All skills follow the open [Agent Skills](https://agentskills.io/specification) standard. Every script imports `..\trader-core\market.py`, so `trader-core` must be installed as a sibling folder alongside the other skills. When using `npx skills add Dhkysf/Trader-Skill-ID`, make sure `trader-core` is included.
+
+| Agent | Install command | How to call a skill | Where files go |
+| --- | --- | --- | --- |
+| Google Antigravity | `python install.py --agent antigravity --dest <folder>` or `agy plugin install https://github.com/Dhkysf/Trader-Skill-ID` | `/trader-news BBCA` | `.agents\skills\` or `~/.gemini/config/skills/` |
+| Claude Code | `claude plugin marketplace add Dhkysf/Trader-Skill-ID` then `claude plugin install trader-skill-id@trader-skill-id` (or `python install.py --agent claude --dest <folder>`) | `/trader-skill-id:trader-news BBCA` (plugin) or `/trader-news BBCA` (local) | `.claude\skills\` or `~/.claude/skills/` |
+| OpenAI Codex | `python install.py --agent agents --dest <folder>` | `$trader-news BBCA` or `/skills` | `.agents\skills\` or `~/.agents/skills/` |
+| DeepSeek Harness | `python install.py --agent agents --dest <folder>` | `/trader-news` or ask in chat | `.agents\skills\` or `.dsh\skills\` |
+| OpenCode | `python install.py --agent agents --dest <folder>` | ask in chat or `/trader-news` | `.agents\skills\` or `.opencode\skills\` / `~/.config/opencode/skills/` |
+| Hermes Agent | `python install.py --agent hermes --dest <folder>` (or `--global`, or add `~/.agents/skills` to `skills.external_dirs` in `~/.hermes/config.yaml`) | `/trader-news BBCA` | `.agents\skills\` or `~/.hermes/skills/trading/` |
+| Pi coding agent | `python install.py --agent agents --dest <folder>` | `/skill:trader-news BBCA` or ask in chat | `.agents\skills\` or `~/.agents/skills/` / `.pi\skills\` |
+| Qwen Code | `python install.py --agent agents --dest <folder>` (requires a trusted workspace for project skills) | `/trader-news BBCA` or ask in chat | `.agents\skills\` or `.qwen\skills\` |
+| Multi-agent CLI | `npx skills add Dhkysf/Trader-Skill-ID` (must include `trader-core`) | depends on agent | agent's skills folder |
+
+Out of scope for this pack: agent-specific hooks, MCP servers, and public marketplace submissions.
+
+## IDX stock list (`data\daftar-saham.csv`)
+
+To scan the full IDX universe with `scan.py universe`:
+
+1. Download "Daftar Saham" from `idx.co.id`.
+2. Open it in Excel or LibreOffice and **Save As CSV UTF-8** to `data\daftar-saham.csv`.
+3. Run `python skills\trader-scanner\scan.py universe --from data\daftar-saham.csv`.
+
 ## How to use it
 
 Everything lands in `trader\` in your workspace, and each skill reads what the last one wrote:
