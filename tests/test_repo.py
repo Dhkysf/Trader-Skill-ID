@@ -68,7 +68,7 @@ class Repo(unittest.TestCase):
         self.assertEqual(plugin["$schema"], "https://antigravity.google/schemas/v1/plugin.json")
         self.assertEqual(plugin["name"], "trader-skill-id")
         self.assertEqual(plugin["displayName"], "Trader Skill ID")
-        self.assertEqual(plugin["version"], "0.1.0")
+        self.assertEqual(plugin["version"], "0.2.0")
         self.assertIsInstance(plugin["description"], str)
         self.assertGreater(len(plugin["description"]), 20)
         self.assertEqual(plugin["author"]["name"], "Dhkysf")
@@ -254,6 +254,42 @@ class Repo(unittest.TestCase):
                 self.assertEqual(fh.read(), '{"budget": 12345678}\n')
             for s in SKILLS:
                 self.assertTrue(os.path.isfile(os.path.join(skills_dir, s, "SKILL.md")), s)
+
+
+    def test_agent_skills_spec_and_neutrality(self):
+        allowed_keys = {"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
+        live_line = "Example dates are examples; use live data (no --now/--offline) unless the user asks for a replay."
+        for s in SKILLS:
+            fm, text = frontmatter(os.path.join(ROOT, "skills", s, "SKILL.md"))
+            self.assertRegex(s, r"^[a-z0-9]+(-[a-z0-9]+)*$", s)
+            self.assertLessEqual(len(s), 64, s)
+            keys = set(re.findall(r"(?m)^([a-zA-Z0-9_-]+):", fm))
+            self.assertTrue(keys.issubset(allowed_keys), "%s unexpected keys: %s" % (s, keys - allowed_keys))
+            m_desc = re.search(r"(?ms)^description:\s*>?-?\s*\n(.*?)(?=^[a-zA-Z0-9_-]+:|\Z)", fm)
+            self.assertIsNotNone(m_desc, s)
+            desc = " ".join(m_desc.group(1).split())
+            self.assertGreaterEqual(len(desc), 1, s)
+            self.assertLessEqual(len(desc), 1024, "%s description is %d chars (>1024)" % (s, len(desc)))
+            self.assertIn(live_line, text, s)
+            if s in ORDER_PATH:
+                self.assertIn("## Agent notes", text, s)
+                self.assertNotIn("set to `ask` in Antigravity", text, s)
+
+    def test_install_py_global_paths(self):
+        sys.path.insert(0, ROOT)
+        try:
+            import install as inst
+        finally:
+            sys.path.pop(0)
+        home = os.path.abspath(os.sep + "fakehome")
+        self.assertEqual(inst.resolve_target("agents", global_install=True, home=home),
+                         os.path.join(home, ".agents", "skills"))
+        self.assertEqual(inst.resolve_target("claude", global_install=True, home=home),
+                         os.path.join(home, ".claude", "skills"))
+        self.assertEqual(inst.resolve_target("hermes", global_install=True, home=home),
+                         os.path.join(home, ".hermes", "skills", "trading"))
+        self.assertEqual(inst.resolve_target("antigravity", global_install=True, home=home),
+                         os.path.join(home, ".gemini", "config", "skills"))
 
 
 if __name__ == "__main__":

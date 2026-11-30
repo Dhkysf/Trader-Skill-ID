@@ -3,6 +3,16 @@
 All notable changes to Trader Skill ID are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.2.0] - 2026-11-30
+
+### Added
+- `install.py` (Python 3.8+ stdlib) to install all `trader-*` skills including `trader-core` into `.agents/skills/`, `.claude/skills/`, `~/.hermes/skills/trading/`, or `~/.gemini/config/skills/` with `--force` cleanup.
+- Claude Code plugin and marketplace manifests (`.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`).
+- `Agent notes` and live-data reminder across `SKILL.md` files, multi-agent install table and `data\daftar-saham.csv` steps in `README.md` and `README.en.md`, and Agent Skills spec + installer tests.
+
+### Changed
+- Made all `SKILL.md` files agent-neutral and moved `argument-hint` into `metadata` for strict `skills-ref` compliance.
+
 ## [0.1.0] - 2026-11-27
 
 ### Added
