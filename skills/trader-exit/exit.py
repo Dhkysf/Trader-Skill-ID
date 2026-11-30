@@ -612,6 +612,7 @@ def gather(a, p=None, cfg=None):
         info = {"symbol": a.symbol.upper(), "side": side, "entry": a.entry, "setup": a.setup or ("orb" if a.or_high is not None else "level"),
                 "date": a.date, "entry_time": a.time, "entry_bar": a.entry_bar, "interval": a.interval or "5m",
                 "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes,
+                "range_start": None,
                 "prev_close": getattr(a, "prev_close", None), "source": "flags"}
     else:
         path = a.from_path or "trader/entry.json"
@@ -635,6 +636,7 @@ def gather(a, p=None, cfg=None):
                 "or_high": a.or_high if a.or_high is not None else orr.get("high"),
                 "or_low": a.or_low if a.or_low is not None else orr.get("low"),
                 "or_minutes": orr.get("minutes") or a.or_minutes,
+                "range_start": doc.get("range_start"),
                 "prev_close": getattr(a, "prev_close", None) if getattr(a, "prev_close", None) is not None else doc.get("prev_close"),
                 "source": path}
         if not info["symbol"] or info["entry"] is None:
@@ -703,6 +705,8 @@ def build_plan(a, now_utc):
             "risk_per_share": float(c["risk"]), "reward_risk": float(c["reward_risk"]), "flat_by": flat_by,
             "stop_detail": c["stop_detail"], "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "note": NOTE,
             "market": p["id"]}
+    if info.get("range_start"):
+        plan["range_start"] = info["range_start"]
     if prev_close is not None:
         pc = D(prev_close, "prev_close")
         if pc > 0:

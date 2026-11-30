@@ -299,6 +299,49 @@ class FxCliTest(unittest.TestCase):
         self.assertIn("per unit", r.stdout)
         self.assertNotIn("a share", r.stdout)
 
+    def test_timemachine_cli_fx_orb_london_and_newyork(self):
+        with open(os.path.join(ROOT, "skills", "trader-budget", "config.fx.example.json"), encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        chains = [
+            ("london", "2026-11-26 05:00", "2026-11-26 05:01", "or-high", 3, "03:00"),
+            ("newyork", "2026-11-26 12:00", "2026-11-26 12:01", "pct:0.1", 37, "08:00"),
+        ]
+        for sess, now_e, now_x, stop_arg, want_bar, want_rs in chains:
+            with tempfile.TemporaryDirectory() as d:
+                os.makedirs(os.path.join(d, "trader"), exist_ok=True)
+                with open(os.path.join(d, "trader", "config.json"), "w", encoding="utf-8") as fh:
+                    json.dump(cfg, fh)
+
+                def run(skill, script, args):
+                    return subprocess.run(
+                        [sys.executable, os.path.join(ROOT, "skills", skill, script)] + args,
+                        cwd=d, capture_output=True, text=True,
+                    )
+
+                r1 = run("trader-entry", "entry.py",
+                         ["check", "EURUSD", "--side", "sell", "--session", sess,
+                          "--offline", EURUSD_GZ, "--now", now_e, "--write"])
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                r2 = run("trader-exit", "exit.py",
+                         ["plan", "--from", "trader/entry.json", "--stop", stop_arg,
+                          "--target", "2R", "--now", now_x, "--write"])
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                with open(os.path.join(d, "trader", "plan.json"), encoding="utf-8") as fh:
+                    plan = json.load(fh)
+                self.assertEqual(plan["entry_bar"], want_bar)
+                self.assertEqual(plan.get("range_start"), want_rs)
+                r3 = run("trader-timemachine", "timemachine.py",
+                         ["run", "--plan", "trader/plan.json", "--offline", EURUSD_GZ,
+                          "--now", now_x, "--seed", "19"])
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                self.assertIn("10,000 replays", r3.stdout)
+                self.assertIn("History:", r3.stdout)
+                r4 = run("trader-timemachine", "timemachine.py",
+                         ["run", "--plan", "trader/plan.json", "--offline", EURUSD_GZ,
+                          "--now", now_x, "--seed", "19"])
+                self.assertEqual(r4.returncode, 0, r4.stderr)
+                self.assertEqual(r3.stdout, r4.stdout)
+
 
 class FxPipelineTest(unittest.TestCase):
     def setUp(self):
@@ -451,6 +494,33 @@ class FxPipelineTest(unittest.TestCase):
         self.assertNotIn("ar_band", doc1["mc"])
         self.assertEqual(tm_mod.slot_map(self.fx, "2026-11-26")["total"], 288)
         self.assertEqual(tm_mod.slot_map(self.fx, "2026-11-28")["total"], 0)
+
+    def test_fx_timemachine_range_start_mismatch_and_history_session(self):
+        with self.assertRaises(tm_mod.TMError) as ctx:
+            tm_mod.normalize_plan({
+                "market": "fx", "symbol": "EURUSD", "side": "sell", "date": "2026-11-26",
+                "entry": 1.09745, "stop": 1.09995, "target": 1.09245,
+                "entry_time": "3:20 AM", "entry_bar": 4, "range_start": "03:00",
+                "setup": "orb", "opening_range": {"minutes": 15},
+            }, p=self.fx)
+        self.assertIn("entry_bar 4 from the London open 03:00 = 03:20 bar, entry_time 3:20 AM", str(ctx.exception))
+
+        with gzip.open(EURUSD_GZ, "rt", encoding="utf-8") as fh:
+            text = fh.read()
+        now_utc = market.local_to_utc(self.fx, datetime.datetime(2026, 11, 26, 17, 0))
+        plan_orb = tm_mod.normalize_plan({
+            "market": "fx", "symbol": "EURUSD", "side": "sell", "date": "2026-11-26",
+            "entry": 1.09745, "stop": 1.09995, "target": 1.09245,
+            "entry_time": "3:20 AM", "entry_bar": 3, "range_start": "03:00",
+            "setup": "orb", "opening_range": {"minutes": 15}, "flat_by": "16:45",
+        }, p=self.fx)
+        doc_orb = tm_mod.time_machine(text, plan_orb, now_utc, replays=50, seed=19, p=self.fx)
+        self.assertEqual(doc_orb["history"]["rule"].get("orb_session"), "london")
+        for tr in doc_orb["history"]["trades"]:
+            open_dt = market.orb_session_open(self.fx, "london", datetime.date.fromisoformat(tr["date"]))
+            earliest_min = open_dt.hour * 60 + open_dt.minute + 20
+            tm_min = tm_mod.parse_clock(tr["time"], "t", p=self.fx)
+            self.assertGreaterEqual(tm_min, earliest_min)
 
 
 if __name__ == "__main__":

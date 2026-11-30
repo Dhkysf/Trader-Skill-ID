@@ -128,6 +128,21 @@ def _session_close_min(sm, clock_min):
     return None
 
 
+def _session_start_min(sm, clock_min):
+    if clock_min in sm["by_min"]:
+        return clock_min
+    if clock_min + 1440 in sm["by_min"]:
+        return clock_min + 1440
+    return None
+
+
+def _orb_session_for_range_start(prof, date_d, range_start):
+    for name, spec in ((prof or {}).get("orb_sessions") or {}).items():
+        if market.orb_session_open(prof, name, date_d).strftime("%H:%M") == range_start:
+            return name, spec.get("tz_label") or name
+    return None, None
+
+
 def _delay_notice(p=None):
     prof = p or _IDX
     delay = int(prof.get("data_delay_min") or 0)
@@ -597,9 +612,9 @@ def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=
 
 # ---------------------------------------------------------------- stop rules and the history replay
 
-def opening_range(D, n):
+def opening_range(D, n, start=0):
     """(high, low) of the first n bars of a session given as {slot: bar} or a list."""
-    rows = [D[i] for i in range(n)]
+    rows = [D[i] for i in range(start, start + n)]
     return max(b["h"] for b in rows), min(b["l"] for b in rows)
 
 
@@ -627,10 +642,22 @@ def history_replay(sessions, rule, last, side="buy", p=None, until_min=None, sym
         else:
             d_slots = slot_map(prof, d)["slots"]
             d_last = next((idx for idx in range(len(D) - 1, -1, -1) if d_slots[idx] + 5 <= until_min), None)
-        if d_last is None or d_last < n:
+        if d_last is None:
             continue
-        oh, ol = opening_range(D, n)
-        kk = next((i for i in range(n, d_last + 1) if (D[i]["c"] > oh if long else D[i]["c"] < ol)), None)
+        if rule.get("orb_session") or rule.get("range_start"):
+            d_sm = slot_map(prof, d)
+            if rule.get("orb_session"):
+                open_dt = market.orb_session_open(prof, rule["orb_session"], datetime.date.fromisoformat(d))
+                rs_min = _session_start_min(d_sm, open_dt.hour * 60 + open_dt.minute)
+            else:
+                rs_min = _session_start_min(d_sm, parse_clock(rule["range_start"], "range_start", p=prof))
+            d_start = d_sm["by_min"].get(rs_min) if rs_min is not None else None
+        else:
+            d_start = 0
+        if d_start is None or d_last < d_start + n:
+            continue
+        oh, ol = opening_range(D, n, start=d_start)
+        kk = next((i for i in range(d_start + n, d_last + 1) if (D[i]["c"] > oh if long else D[i]["c"] < ol)), None)
         if kk is None:
             continue
         e = _tick_nearest(prof, D[kk]["c"], symbol=symbol)
@@ -750,6 +777,15 @@ def normalize_plan(raw, src="flags", p=None):
         raise TMError("a sell needs target < entry < stop (got target %s, entry %s, stop %s)" % (target, entry, stop))
     k = None
     open_min = sm["slots"][0]
+    range_start = None
+    rs_min = None
+    if raw.get("range_start"):
+        rs_clock = parse_clock(raw["range_start"], "range_start", p=prof)
+        rs_min = _session_start_min(sm, rs_clock)
+        if (rs_clock - open_min) % 5 or rs_min is None:
+            raise TMError("range_start %s is outside %s session hours on %s"
+                          % (raw["range_start"], prof.get("exchange", "market"), date))
+        range_start = clock24(rs_min)
     if raw.get("entry_time"):
         close_min = parse_clock(raw["entry_time"], "entry_time", p=prof)
         if (close_min - open_min) % 5:
@@ -767,7 +803,21 @@ def normalize_plan(raw, src="flags", p=None):
             kb = int(raw["entry_bar"])
         except (TypeError, ValueError):
             raise TMError("entry_bar must be a bar number, got %r" % raw["entry_bar"])
-        if k is not None:
+        if range_start is not None:
+            kb_start_min = rs_min + 5 * kb
+            kb_slot = sm["by_min"].get(kb_start_min) if kb >= 0 else None
+            if k is not None:
+                if kb_slot != k:
+                    _, sess_label = _orb_session_for_range_start(prof, date_d, range_start)
+                    origin = ("the %s open %s" % (sess_label, range_start)) if sess_label else ("range_start %s" % range_start)
+                    raise TMError("the plan disagrees with itself: entry_bar %d from %s = %s bar, entry_time %s"
+                                  % (kb, origin, clock24(kb_start_min), raw["entry_time"]))
+            else:
+                if kb_slot is None:
+                    raise TMError("entry_bar %d from %s is outside %s session hours on %s"
+                                  % (kb, range_start, prof.get("exchange", "market"), date))
+                k = kb_slot
+        elif k is not None:
             wall_k = (sm["slots"][k] - open_min) // 5 if 0 <= k < sm["total"] else None
             if kb != k and kb != wall_k:
                 raise TMError("the plan disagrees with itself: entry_bar %d but entry_time %s is bar %d"
@@ -802,6 +852,8 @@ def normalize_plan(raw, src="flags", p=None):
     }
     if raw.get("prev_close") is not None:
         out["prev_close"] = _num(raw["prev_close"], "prev_close")
+    if range_start is not None:
+        out["range_start"] = range_start
     return out
 
 
@@ -818,11 +870,21 @@ def resolve_rule(plan, entry_day, p=None):
     rule = {"setup": "orb", "or_minutes": plan["opening_range"]["minutes"], "stop_rule": plan["stop_rule"],
             "target_r": plan["target_r"],
             "stop_pct": round(100.0 * plan["risk_per_share"] / plan["entry"], 4)}
+    start_slot = 0
+    if plan.get("range_start"):
+        date_d = datetime.date.fromisoformat(plan["date"])
+        sm = slot_map(prof, plan["date"])
+        rs_min = _session_start_min(sm, parse_clock(plan["range_start"], "range_start", p=prof))
+        start_slot = sm["by_min"][rs_min] if rs_min is not None else 0
+        orb_sess, _ = _orb_session_for_range_start(prof, date_d, plan["range_start"])
+        rule["range_start"] = plan["range_start"]
+        if orb_sess:
+            rule["orb_session"] = orb_sess
     far = "or_low" if long else "or_high"
     if rule["stop_rule"] == "auto":
         rule["stop_rule"] = "pct"
-        if all(i in entry_day for i in range(n)):
-            oh, ol = opening_range(entry_day, n)
+        if all(i in entry_day for i in range(start_slot, start_slot + n)):
+            oh, ol = opening_range(entry_day, n, start=start_slot)
             tol = float(market.price_tol(prof, plan["stop"], symbol=plan["symbol"]))
             if abs(_tick_away(prof, (oh + ol) / 2, long, symbol=plan["symbol"]) - plan["stop"]) < tol:
                 rule["stop_rule"] = "or_mid"

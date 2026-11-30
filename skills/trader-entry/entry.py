@@ -449,6 +449,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     if setup == "orb" and prof.get("orb_sessions"):
         orb_open = market.orb_session_open(prof, session_name or "london", day)
         windows = [(orb_open, tw[-1][1])]
+        res["range_start"] = hm(orb_open.time())
     else:
         windows = tw
     open_dt, close_dt = windows[0][0], windows[-1][1]
@@ -617,6 +618,8 @@ def entry_doc(res, now_utc):
            "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
     if res.get("market"):
         doc["market"] = res["market"]
+    if res.get("range_start"):
+        doc["range_start"] = res["range_start"]
     if res.get("prev_close") is not None:
         doc["prev_close"] = res["prev_close"]
     return doc
