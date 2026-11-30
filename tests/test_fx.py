@@ -677,6 +677,45 @@ class FxPipelineTest(unittest.TestCase):
             self.assertEqual(p_sell["stop_rule"], "range_high")
             self.assertEqual(p_sell["stop"], 1.0568)
 
+    def test_fx_range_fresh_chain_and_timemachine(self):
+        def _cli(script, args, cwd):
+            return subprocess.run([sys.executable, os.path.join(ROOT, script)] + args, cwd=cwd, capture_output=True, text=True)
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "trader"), exist_ok=True)
+            cfg = os.path.join(d, "trader", "config.json")
+            with open(cfg, "w", encoding="utf-8") as fh:
+                json.dump({"market": "fx", "paper": True, "allow_short": True}, fh)
+            r_ent = _cli(
+                "skills/trader-entry/entry.py",
+                ["check", "EURUSD", "--setup", "range", "--side", "sell", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--write"],
+                cwd=d,
+            )
+            self.assertEqual(r_ent.returncode, 0, r_ent.stdout + r_ent.stderr)
+            with open(os.path.join(d, "trader", "entry.json"), encoding="utf-8") as fh:
+                edoc = json.load(fh)
+            self.assertEqual(edoc["status"], "triggered")
+            self.assertEqual(edoc["minutes_since"], 0)
+            self.assertEqual(edoc["side"], "sell")
+
+            r_ex = _cli(
+                "skills/trader-exit/exit.py",
+                ["plan", "--config", cfg, "--from", "trader/entry.json", "--now", "2026-11-26 10:30", "--write"],
+                cwd=d,
+            )
+            self.assertEqual(r_ex.returncode, 0, r_ex.stderr)
+            self.assertIn("pips", r_ex.stdout)
+            with open(os.path.join(d, "trader", "plan.json"), encoding="utf-8") as fh:
+                pdoc = json.load(fh)
+            self.assertEqual(pdoc["stop_rule"], "range_high")
+            self.assertEqual(pdoc["stop"], pdoc["base_high"])
+
+            tm_args = ["run", "--plan", "trader/plan.json", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--seed", "19"]
+            r_tm1 = _cli("skills/trader-timemachine/timemachine.py", tm_args, cwd=d)
+            r_tm2 = _cli("skills/trader-timemachine/timemachine.py", tm_args, cwd=d)
+            self.assertEqual(r_tm1.returncode, 0, r_tm1.stderr)
+            self.assertEqual(r_tm1.stdout, r_tm2.stdout)
+            self.assertIn("History:", r_tm1.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

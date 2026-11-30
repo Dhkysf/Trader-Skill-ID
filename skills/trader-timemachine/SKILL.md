@@ -138,6 +138,17 @@ side. It did in 53.6 %. The replays came out close to a coin flip, and the
 real history was slightly worse than even. That is the honest answer for this setup, and it is what
 the user should hear before `/trader-budget` sizes it in 100-share lots.
 
+### Range replay example (WIB)
+
+EURUSD, Thursday 2026-11-26 at 22:30 WIB (10:30 ET). Replay a `range` plan
+from `trader/plan.json` (or pass `--setup range --stop-rule range_high|range_low|range_mid|atr`):
+
+```bash
+python "<skill-dir>/timemachine.py" run --plan trader/plan.json --seed 19
+```
+
+More setups beyond `orb` and `range` are out of scope.
+
 ## Rules
 
 - Every number comes from the run. Never round a coin flip up into an edge.

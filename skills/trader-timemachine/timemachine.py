@@ -618,12 +618,35 @@ def opening_range(D, n, start=0):
     return max(b["h"] for b in rows), min(b["l"] for b in rows)
 
 
-def rule_stop(rule, oh, ol, entry, long, p=None, symbol=None):
+def _atr_of(bars, n=14):
+    if not bars or len(bars) < 3:
+        return None, 0
+    trs, prev = [], None
+    for b in bars:
+        tr = b["h"] - b["l"]
+        if prev is not None:
+            tr = max(tr, abs(b["h"] - prev), abs(b["l"] - prev))
+        trs.append(tr)
+        prev = b["c"]
+    use = trs[-n:]
+    return sum(use) / len(use), len(use)
+
+
+def rule_stop(rule, oh, ol, entry, long, p=None, symbol=None, bars_to_entry=None):
     r = rule["stop_rule"]
-    if r == "or_mid":
+    if r in ("or_mid", "range_mid"):
         return _tick_away(p, (oh + ol) / 2, long, symbol=symbol)
     if r in ("or_low", "or_high"):
         return _tick_away(p, ol if long else oh, long, symbol=symbol)
+    if r == "range_low":
+        return _tick_away(p, ol, long, symbol=symbol)
+    if r == "range_high":
+        return _tick_away(p, oh, long, symbol=symbol)
+    if r == "atr":
+        atr, _ = _atr_of(bars_to_entry)
+        if atr is not None:
+            mult = float(rule.get("atr_mult") or 1.0)
+            return _tick_away(p, entry - mult * atr if long else entry + mult * atr, long, symbol=symbol)
     frac = rule["stop_pct"] / 100.0
     return _tick_away(p, entry * (1 - frac) if long else entry * (1 + frac), long, symbol=symbol)
 
@@ -634,6 +657,71 @@ def history_replay(sessions, rule, last, side="buy", p=None, until_min=None, sym
     target, bar by bar, else the close at --until."""
     prof = p or _IDX
     long = side == "buy"
+    if rule.get("setup") == "range":
+        n = int(rule.get("base_bars") or 12)
+        entry_slot = int(rule.get("entry_slot") or n)
+        lo_r, hi_r = float(rule["min_range"]), float(rule["max_range"])
+        is_fx = market.is_fx(prof)
+        pip = float(market.pip_size(prof, symbol)) if is_fx else None
+        trades = []
+        for d, D in sessions:
+            if until_min is None:
+                d_last = min(last, len(D) - 1)
+            else:
+                d_slots = slot_map(prof, d)["slots"]
+                d_last = next((idx for idx in range(len(D) - 1, -1, -1) if d_slots[idx] + 5 <= until_min), None)
+            if d_last is None or d_last < n:
+                continue
+            d_slots = slot_map(prof, d)["slots"]
+            lo_k = max(n, entry_slot - 12)
+            hi_k = min(d_last, entry_slot + 12)
+            kk = None
+            trig_bh = trig_bl = None
+            for i in range(lo_k, hi_k + 1):
+                if i - n < 0 or i >= len(D):
+                    continue
+                if d_slots[i] - d_slots[i - n] != n * 5:
+                    continue
+                bh = max(D[j]["h"] for j in range(i - n, i))
+                bl = min(D[j]["l"] for j in range(i - n, i))
+                height = ((bh - bl) / pip) if is_fx else (((bh - bl) / bl * 100.0) if bl > 0 else 0.0)
+                if not (lo_r <= height <= hi_r):
+                    continue
+                if (D[i]["c"] > bh) if long else (D[i]["c"] < bl):
+                    kk, trig_bh, trig_bl = i, bh, bl
+                    break
+            if kk is None:
+                continue
+            e = _tick_nearest(prof, D[kk]["c"], symbol=symbol)
+            bars_to_e = D[:kk + 1]
+            s = rule_stop(rule, trig_bh, trig_bl, e, long, p=prof, symbol=symbol, bars_to_entry=bars_to_e)
+            risk = (e - s) if long else (s - e)
+            if risk <= 0:
+                continue
+            t = _tick_nearest(prof, e + rule["target_r"] * risk if long else e - rule["target_r"] * risk, symbol=symbol)
+            oc = None
+            for b in D[kk + 1:d_last + 1]:
+                if (b["l"] <= s) if long else (b["h"] >= s):
+                    oc = "stop"
+                    break
+                if (b["h"] >= t) if long else (b["l"] <= t):
+                    oc = "target"
+                    break
+            cl = D[d_last]["c"]
+            R = ((t - e) if long else (e - t)) / risk if oc == "target" else -1.0 if oc == "stop" else \
+                ((cl - e) if long else (e - cl)) / risk
+            bar_min = int(D[kk]["start"][:2]) * 60 + int(D[kk]["start"][3:])
+            trades.append({"date": d, "time": clock12(bar_min + 5), "entry": e, "stop": s, "target": t,
+                           "outcome": oc or "close", "R": round(R, 2)})
+        return {
+            "sessions": len(sessions), "triggered": len(trades),
+            "target": sum(1 for x in trades if x["outcome"] == "target"),
+            "stop": sum(1 for x in trades if x["outcome"] == "stop"),
+            "close": sum(1 for x in trades if x["outcome"] == "close"),
+            "green": sum(1 for x in trades if x["R"] > 0),
+            "avg_R": round(statistics.mean(x["R"] for x in trades), 3) if trades else None,
+            "rule": rule, "trades": trades,
+        }
     n = rule["or_minutes"] // 5
     trades = []
     for d, D in sessions:
@@ -854,18 +942,58 @@ def normalize_plan(raw, src="flags", p=None):
         out["prev_close"] = _num(raw["prev_close"], "prev_close")
     if range_start is not None:
         out["range_start"] = range_start
+    if out["setup"].lower() == "range" or raw.get("base_bars") is not None:
+        out["base_bars"] = int(raw.get("base_bars") or 12)
+    if raw.get("base_high") is not None:
+        out["base_high"] = _num(raw["base_high"], "base_high")
+    if raw.get("base_low") is not None:
+        out["base_low"] = _num(raw["base_low"], "base_low")
+    if raw.get("atr_mult") is not None:
+        out["atr_mult"] = float(raw["atr_mult"])
     return out
 
 
 def resolve_rule(plan, entry_day, p=None):
-    """The rule the history replay uses: orb, the plan's opening range, its stop rule
-    (or_mid, or_low / or_high, or 'pct' = the plan's stop distance as a percent of
-    the entry), and the plan's target R. 'auto' works the stop rule out from the
-    plan day's own opening range. None when the setup is not orb."""
-    if plan["setup"].lower() != "orb":
-        return None
+    """The rule the history replay uses: orb or range, with its stop rule and target R."""
     prof = p or _IDX
     long = plan["side"] == "buy"
+    setup_l = plan["setup"].lower()
+    if setup_l == "range":
+        is_fx = market.is_fx(prof)
+        lo_r, hi_r = (8.0, 40.0) if is_fx else (0.5, 3.0)
+        rule = {
+            "setup": "range",
+            "base_bars": int(plan.get("base_bars") or 12),
+            "entry_slot": int(plan["entry_bar"]),
+            "min_range": lo_r,
+            "max_range": hi_r,
+            "stop_rule": plan["stop_rule"],
+            "target_r": plan["target_r"],
+            "stop_pct": round(100.0 * plan["risk_per_share"] / plan["entry"], 4),
+        }
+        if plan.get("atr_mult") is not None:
+            rule["atr_mult"] = float(plan["atr_mult"])
+        elif rule["stop_rule"] == "atr":
+            rule["atr_mult"] = 1.0
+        far = "range_low" if long else "range_high"
+        if rule["stop_rule"] == "auto":
+            rule["stop_rule"] = far
+            if plan.get("base_high") is not None and plan.get("base_low") is not None:
+                bh, bl = float(plan["base_high"]), float(plan["base_low"])
+                tol = float(market.price_tol(prof, plan["stop"], symbol=plan["symbol"]))
+                if abs(_tick_away(prof, (bh + bl) / 2, long, symbol=plan["symbol"]) - plan["stop"]) < tol:
+                    rule["stop_rule"] = "range_mid"
+                elif abs(_tick_away(prof, bl if long else bh, long, symbol=plan["symbol"]) - plan["stop"]) < tol:
+                    rule["stop_rule"] = far
+                else:
+                    rule["stop_rule"] = "pct"
+        elif rule["stop_rule"] not in ("range_low", "range_high", "range_mid", "atr"):
+            rule["stop_rule"] = "pct"
+        if rule["stop_rule"] != "pct":
+            del rule["stop_pct"]
+        return rule
+    if setup_l != "orb":
+        return None
     n = plan["opening_range"]["minutes"] // 5
     rule = {"setup": "orb", "or_minutes": plan["opening_range"]["minutes"], "stop_rule": plan["stop_rule"],
             "target_r": plan["target_r"],
@@ -1146,12 +1274,15 @@ def report(doc):
     if h.get("rule"):
         ru = h["rule"]
         stop_words = {"or_mid": "opening-range midpoint", "or_low": "opening-range low",
-                      "or_high": "opening-range high"}.get(ru["stop_rule"],
-                                                           "%.2f %% from the entry" % ru.get("stop_pct", 0))
+                      "or_high": "opening-range high", "range_low": "base low",
+                      "range_high": "base high", "range_mid": "base midpoint",
+                      "atr": "%gx ATR(14)" % ru.get("atr_mult", 1.0)}.get(
+                          ru["stop_rule"], "%.2f %% from the entry" % ru.get("stop_pct", 0))
         if h["triggered"]:
-            lines.append("History: the same rule (%d-min opening range, stop at the %s, %gR target) on each of "
+            setup_desc = ("%d-bar range" % ru.get("base_bars", 12)) if ru.get("setup") == "range" else ("%d-min opening range" % ru["or_minutes"])
+            lines.append("History: the same rule (%s, stop at the %s, %gR target) on each of "
                          "those %d real sessions fired %d times: %d target, %d stop, %d neither. Average R %+.3f."
-                         % (ru["or_minutes"], stop_words, ru["target_r"], h["sessions"], h["triggered"],
+                         % (setup_desc, stop_words, ru["target_r"], h["sessions"], h["triggered"],
                             h["target"], h["stop"], h["close"], h["avg_R"]))
         else:
             lines.append("History: the same rule never fired in those %d sessions." % h["sessions"])
@@ -1305,7 +1436,8 @@ def main(argv=None):
         p.add_argument("--entry-time", help="the entry bar's close, e.g. %s" % _clock_examples(_help_prof))
         p.add_argument("--setup", default="orb")
         p.add_argument("--or-minutes", type=int, default=15)
-        p.add_argument("--stop-rule", default="auto", choices=["auto", "or_mid", "or_low", "or_high", "pct"])
+        p.add_argument("--stop-rule", default="auto",
+                       choices=["auto", "or_mid", "or_low", "or_high", "range_low", "range_high", "range_mid", "atr", "pct"])
         p.add_argument("--replays", type=int, default=10000)
         p.add_argument("--seed", type=int, default=19)
         p.add_argument("--window", type=int, default=2, help="draw from the same time of day +- this many bars")
