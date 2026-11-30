@@ -13,6 +13,9 @@ Tidak ada order yang berjalan tanpa persetujuan Anda. Semua order selalu manual,
 ## Istilah singkat
 
 - **ORB (Opening-Range Breakout)**: penembusan harga di atas atau di bawah rentang harga pembukaan (bawaan 15 menit pertama).
+- **Range breakout**: kotak harga 12 candle 5 menit terakhir yang ikut bergeser; sinyal saat candle tutup di luar kotak.
+- **Fresh / Stale**: sinyal <= 15 menit (fresh) vs sudah basi (stale, jangan dikejar).
+- **ATR**: rata-rata gerak harga 14 candle terakhir, dipakai untuk jarak stop.
 - **Stop (stop-loss)**: batas harga keluar otomatis jika skenario gagal, untuk membatasi rugi.
 - **R**: satuan risiko awal per transaksi (1R = jarak dari harga masuk ke stop; 2R = dua kali jarak tersebut).
 - **ARA/ARB**: Auto Rejection Atas / Bawah, batas kenaikan dan penurunan harga harian saham di IDX.
@@ -23,11 +26,11 @@ Tidak ada order yang berjalan tanpa persetujuan Anda. Semua order selalu manual,
 
 | Perintah | Tugas | Pasar | Fungsi |
 | --- | --- | --- | --- |
-| `/trader-scanner` | Pemindai Grafik | IDX, Forex | Mencari setup harian dan breakout rentang pembukaan (ORB). |
+| `/trader-scanner` | Pemindai Grafik | IDX, Forex | Mencari setup harian, breakout rentang pembukaan (ORB), dan range breakout. |
 | `/trader-news` | Pemantau Berita | IDX (RSS + harga), Forex (harga) | Memantau berita RSS Indonesia dan pergerakan harga harian. |
-| `/trader-entry` | Penentu Masuk | IDX, Forex | Mengawasi candle demi candle dan memberi tanda saat harga tutup menembus level. |
-| `/trader-exit` | Perencana Keluar | IDX, Forex | Menentukan stop dan target sebelum masuk, termasuk cek tick dan ARA/ARB. |
-| `/trader-timemachine` | Time Machine | IDX, Forex | Simulasi 10.000 sesi + riwayat aturan yang sama pada 60 hari terakhir. |
+| `/trader-entry` | Penentu Masuk | IDX, Forex | Mengawasi candle demi candle untuk setup ORB, level, dan range, dengan label fresh/stale. |
+| `/trader-exit` | Perencana Keluar | IDX, Forex | Menentukan stop (termasuk stop range dan ATR) dan target sebelum masuk, plus cek tick dan ARA/ARB. |
+| `/trader-timemachine` | Time Machine | IDX, Forex | Simulasi 10.000 sesi + riwayat aturan yang sama pada 60 hari terakhir, termasuk setup range. |
 | `/trader-budget` | Pengatur Modal | IDX, Forex | Menghitung ukuran lot sesuai batas rugi maksimal per transaksi. |
 | `/trader-risk` | Pemeriksa Risiko | IDX, Forex | Mengecek setiap order terhadap aturan Anda: PASS atau BLOCK dengan alasan. |
 | `/trader-broker` | Tiket Manual | IDX, Forex | Menampilkan tiket order manual, mencatat persetujuan "yes" dan hasil fill. |
@@ -35,18 +38,28 @@ Tidak ada order yang berjalan tanpa persetujuan Anda. Semua order selalu manual,
 
 Modul bersama: `/trader-core` - aturan pasar, jam bursa, hari libur, dan pembulatan tick dari `markets/*.json`.
 
+Versi saat ini: 0.2.0 - lihat [CHANGELOG.md](CHANGELOG.md).
+
 ## Instalasi (Google Antigravity)
 
 **(a) Disarankan: folder trading khusus (Antigravity IDE)**
 
 Setiap skill menulis file kerja (`watchlist.json`, `plan.json`, `orders.json`, `state/`) ke dalam folder `trader\` di direktori kerja Anda. Memakai folder khusus menjaga file trading terpisah dari repositori kode.
 
-Di PowerShell, salin skill ke `.agents\skills\` di folder trading Anda:
+Di PowerShell, pasang skill ke `.agents\skills\` di folder trading Anda:
 
 ```powershell
-New-Item -ItemType Directory -Force -Path "E:\Projects\Trading-Lab\.agents\skills"
-Copy-Item -Recurse -Force ".\skills\trader-*" "E:\Projects\Trading-Lab\.agents\skills\"
+python install.py --agent antigravity --dest E:\Projects\Trading-Lab
 ```
+
+Update ke versi baru:
+
+```powershell
+git pull
+python install.py --agent antigravity --dest E:\Projects\Trading-Lab --force
+```
+
+Folder `trader\` dan `data\` tidak tersentuh.
 
 Buka folder tersebut di Google Antigravity, mulai chat baru, lalu jalankan `/trader-news BBCA`.
 
@@ -105,10 +118,13 @@ python skills\trader-scanner\scan.py universe --from data\daftar-saham.csv
 python skills\trader-scanner\scan.py daily
 python skills\trader-scanner\scan.py orb --at 10:15
 python skills\trader-scanner\scan.py orb --session london
+python skills\trader-scanner\scan.py range
 python skills\trader-news\news.py --tickers BBCA --hours 12
 python skills\trader-entry\entry.py check BBCA --setup orb
+python skills\trader-entry\entry.py check EURUSD --setup range --side sell
 python skills\trader-entry\entry.py watch BBCA --every 30
 python skills\trader-exit\exit.py plan --stop or-mid --target 1R --write
+python skills\trader-exit\exit.py plan --from trader\entry.json --stop atr:1.5 --target 2R --write
 python skills\trader-timemachine\timemachine.py run --write
 python skills\trader-budget\size.py --write
 python skills\trader-risk\check.py
@@ -116,6 +132,8 @@ python skills\trader-broker\ticket.py show
 python skills\trader-alerts\alerts.py add --from-plan
 python skills\trader-alerts\alerts.py check
 ```
+
+Untuk sinyal SELL, tambahkan `--side sell` saat menjalankan `entry.py`.
 
 Menjalankan tes offline:
 

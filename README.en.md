@@ -13,6 +13,9 @@ No order goes through until you say yes. Orders are always manual, with paper tr
 ## Short glossary
 
 - **ORB (Opening-Range Breakout)**: price closing above or below the opening range (first 15 minutes by default).
+- **Range breakout**: rolling price box of the last 12 five-minute bars; signals when a bar closes outside the box.
+- **Fresh / Stale**: signal <= 15 minutes old (fresh) vs. too old to chase (stale).
+- **ATR**: average price movement over the last 14 bars, used to set stop distance.
 - **Stop (stop-loss)**: the exit price if the setup fails, to cap your loss.
 - **R**: initial risk unit per trade (1R = distance from entry to stop; 2R = twice that distance).
 - **ARA/ARB**: Auto Rejection Atas / Bawah, daily upper and lower price limits on IDX stocks.
@@ -23,11 +26,11 @@ No order goes through until you say yes. Orders are always manual, with paper tr
 
 | Command | Job | Markets | What it does |
 | --- | --- | --- | --- |
-| `/trader-scanner` | Chart Scanner | IDX, Forex | Scans for daily setups and opening-range breakouts (ORB). |
+| `/trader-scanner` | Chart Scanner | IDX, Forex | Scans for daily setups, opening-range breakouts (ORB), and range breakouts. |
 | `/trader-news` | News Monitor | IDX (RSS + price), Forex (price) | Tracks Indonesian RSS headlines and daily price moves. |
-| `/trader-entry` | Entry Timer | IDX, Forex | Watches bars and flags the first closed bar past the level. |
-| `/trader-exit` | Exit Planner | IDX, Forex | Sets stop and target before entry, checking ticks and ARA/ARB. |
-| `/trader-timemachine` | Time Machine | IDX, Forex | Runs 10,000 simulated sessions + past history over the last 60 days. |
+| `/trader-entry` | Entry Timer | IDX, Forex | Watches bars for ORB, level, and range setups, with fresh/stale labels. |
+| `/trader-exit` | Exit Planner | IDX, Forex | Sets stop (including range and ATR stops) and target before entry, checking ticks and ARA/ARB. |
+| `/trader-timemachine` | Time Machine | IDX, Forex | Runs 10,000 simulated sessions + past history over the last 60 days, including range setups. |
 | `/trader-budget` | Budget Manager | IDX, Forex | Sizes lots to your budget and max loss per trade. |
 | `/trader-risk` | Risk Manager | IDX, Forex | Checks every order against your rules: PASS or BLOCK with reasons. |
 | `/trader-broker` | Order Executor | IDX, Forex | Renders manual order tickets and logs your explicit yes and fills. |
@@ -35,18 +38,28 @@ No order goes through until you say yes. Orders are always manual, with paper tr
 
 Shared module: `/trader-core` - market rules, trading hours, holidays, and tick rounding from `markets/*.json`.
 
+Current version: 0.2.0 - see [CHANGELOG.md](CHANGELOG.md).
+
 ## Install (Google Antigravity)
 
 **(a) Recommended: a dedicated trading folder (Antigravity IDE)**
 
 The skills write working files (`watchlist.json`, `plan.json`, `orders.json`, `state/`) into `trader\` inside your current folder. A dedicated folder keeps trading state out of your code repos.
 
-In PowerShell, copy the skills into your trading folder's `.agents\skills\` directory:
+In PowerShell, install the skills into your trading folder's `.agents\skills\` directory:
 
 ```powershell
-New-Item -ItemType Directory -Force -Path "E:\Projects\Trading-Lab\.agents\skills"
-Copy-Item -Recurse -Force ".\skills\trader-*" "E:\Projects\Trading-Lab\.agents\skills\"
+python install.py --agent antigravity --dest E:\Projects\Trading-Lab
 ```
+
+Updating to a new version:
+
+```powershell
+git pull
+python install.py --agent antigravity --dest E:\Projects\Trading-Lab --force
+```
+
+Your `trader\` and `data\` folders are not touched.
 
 Open that folder in Google Antigravity, start a new chat, and run `/trader-news BBCA`.
 
@@ -105,10 +118,13 @@ python skills\trader-scanner\scan.py universe --from data\daftar-saham.csv
 python skills\trader-scanner\scan.py daily
 python skills\trader-scanner\scan.py orb --at 10:15
 python skills\trader-scanner\scan.py orb --session london
+python skills\trader-scanner\scan.py range
 python skills\trader-news\news.py --tickers BBCA --hours 12
 python skills\trader-entry\entry.py check BBCA --setup orb
+python skills\trader-entry\entry.py check EURUSD --setup range --side sell
 python skills\trader-entry\entry.py watch BBCA --every 30
 python skills\trader-exit\exit.py plan --stop or-mid --target 1R --write
+python skills\trader-exit\exit.py plan --from trader\entry.json --stop atr:1.5 --target 2R --write
 python skills\trader-timemachine\timemachine.py run --write
 python skills\trader-budget\size.py --write
 python skills\trader-risk\check.py
@@ -116,6 +132,8 @@ python skills\trader-broker\ticket.py show
 python skills\trader-alerts\alerts.py add --from-plan
 python skills\trader-alerts\alerts.py check
 ```
+
+For a SELL hit, pass `--side sell` to `entry.py`.
 
 Run the offline test suite:
 
