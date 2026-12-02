@@ -5,6 +5,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [0.2.1] - 2026-12-02
 
+### Changed
+- README install steps and intro are agent-neutral.
+
 ### Fixed
 - `trader-entry` checks both buy and sell sides on forex `check`/`watch` when `--side` is omitted, picking the most recent trigger (and asking for `--side` on a same-bar tie).
 - `trader-timemachine` keeps forex sessions with a late Sunday reopen when every bar from the plan's range start to the flat time is present.

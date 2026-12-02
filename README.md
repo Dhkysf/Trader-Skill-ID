@@ -2,7 +2,7 @@
 
 English: [README.en.md](README.en.md)
 
-Asisten analisis day-trading di Google Antigravity untuk trader Indonesia: saham Indonesia (IDX/BEI) dan spot forex 24/5.
+Asisten analisis day-trading untuk agent AI (Claude Code, OpenAI Codex, Google Antigravity, Hermes Agent, OpenCode, Pi, Qwen Code, DeepSeek Harness, dan agent lain yang mendukung Agent Skills) untuk trader Indonesia: saham Indonesia (IDX/BEI) dan spot forex 24/5.
 
 Gratis, lisensi MIT, tanpa daftar akun, tanpa API key. Semua skrip memakai Python standar (3.8+) yang membaca data publik: grafik Yahoo Finance dan feed RSS keuangan Indonesia.
 
@@ -40,34 +40,28 @@ Modul bersama: `/trader-core` - aturan pasar, jam bursa, hari libur, dan pembula
 
 Versi saat ini: 0.2.1 - lihat [CHANGELOG.md](CHANGELOG.md).
 
-## Instalasi (Google Antigravity)
-
-**(a) Disarankan: folder trading khusus (Antigravity IDE)**
+## Instalasi
 
 Setiap skill menulis file kerja (`watchlist.json`, `plan.json`, `orders.json`, `state/`) ke dalam folder `trader\` di direktori kerja Anda. Memakai folder khusus menjaga file trading terpisah dari repositori kode.
 
 Di PowerShell, pasang skill ke `.agents\skills\` di folder trading Anda:
 
 ```powershell
-python install.py --agent antigravity --dest E:\Projects\Trading-Lab
+python install.py --agent agents --dest E:\Projects\Trading-Lab
 ```
+
+Claude Code: pakai `--agent claude`.
 
 Update ke versi baru:
 
 ```powershell
 git pull
-python install.py --agent antigravity --dest E:\Projects\Trading-Lab --force
+python install.py --agent agents --dest E:\Projects\Trading-Lab --force
 ```
 
 Folder `trader\` dan `data\` tidak tersentuh.
 
-Buka folder tersebut di Google Antigravity, mulai chat baru, lalu jalankan `/trader-news BBCA`.
-
-**(b) Antigravity CLI (`agy`)**
-
-```powershell
-agy plugin install https://github.com/Dhkysf/Trader-Skill-ID
-```
+Buka folder tersebut di agent Anda, mulai chat baru, lalu jalankan `/trader-news BBCA` (cara memanggil skill per agent ada di tabel di bawah).
 
 Membutuhkan Python 3.8 atau lebih baru. Tidak perlu `pip install`.
 
@@ -160,7 +154,7 @@ Aturan pasar disimpan di `skills\trader-core\markets\`, bukan di dalam skrip:
 
 **Bukan saran investasi / bukan nasihat keuangan.** Perangkat lunak ini hanya membaca data publik dan melakukan perhitungan. Ia tidak mengetahui kondisi keuangan Anda dan tidak bisa meramal masa depan. Sebagian besar pelaku day trading mengalami kerugian. Anda bisa kehilangan uang. Putuskan sendiri, dan konsultasikan dengan penasihat berlisensi jika membutuhkan nasihat.
 
-**Tidak ada order yang berjalan tanpa persetujuan "yes" dari Anda.** Hanya `/trader-broker` yang menyiapkan tiket order, dan hanya setelah `/trader-risk` memberi status PASS serta Anda mengetik `yes` secara eksplisit untuk order tersebut. Semua order selalu manual: Anda sendiri yang memasukkannya ke aplikasi broker. Set izin tool order di Antigravity ke `ask` (jangan `allow`), dan jangan gunakan mode Turbo di workspace trading.
+**Tidak ada order yang berjalan tanpa persetujuan "yes" dari Anda.** Hanya `/trader-broker` yang menyiapkan tiket order, dan hanya setelah `/trader-risk` memberi status PASS serta Anda mengetik `yes` secara eksplisit untuk order tersebut. Semua order selalu manual: Anda sendiri yang memasukkannya ke aplikasi broker. Set izin tool order di agent Anda ke `ask` (jangan `allow` / auto-approve), dan jangan aktifkan mode otomatis di workspace trading.
 
 **Paper trading sebagai bawaan.** `"paper": true` dan `"broker": "manual"` adalah bawaan di `config.example.json` maupun `config.fx.example.json`.
 

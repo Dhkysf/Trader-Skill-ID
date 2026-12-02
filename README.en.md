@@ -2,7 +2,7 @@
 
 Bahasa Indonesia: [README.md](README.md)
 
-Agent skills for day-trading analysis in Google Antigravity for Indonesian traders: Indonesian stocks (IDX/BEI) and 24/5 spot forex.
+Day-trading analysis assistant for AI agents (Claude Code, OpenAI Codex, Google Antigravity, Hermes Agent, OpenCode, Pi, Qwen Code, DeepSeek Harness, and other Agent Skills agents) for Indonesian traders: Indonesian stocks (IDX/BEI) and 24/5 spot forex.
 
 Free, MIT, no signup, no API key. Plain standard-library Python (3.8+) reading public data: Yahoo Finance charts and Indonesian financial RSS feeds.
 
@@ -40,34 +40,28 @@ Shared module: `/trader-core` - market rules, trading hours, holidays, and tick 
 
 Current version: 0.2.1 - see [CHANGELOG.md](CHANGELOG.md).
 
-## Install (Google Antigravity)
-
-**(a) Recommended: a dedicated trading folder (Antigravity IDE)**
+## Install
 
 The skills write working files (`watchlist.json`, `plan.json`, `orders.json`, `state/`) into `trader\` inside your current folder. A dedicated folder keeps trading state out of your code repos.
 
 In PowerShell, install the skills into your trading folder's `.agents\skills\` directory:
 
 ```powershell
-python install.py --agent antigravity --dest E:\Projects\Trading-Lab
+python install.py --agent agents --dest E:\Projects\Trading-Lab
 ```
+
+Claude Code: use `--agent claude`.
 
 Updating to a new version:
 
 ```powershell
 git pull
-python install.py --agent antigravity --dest E:\Projects\Trading-Lab --force
+python install.py --agent agents --dest E:\Projects\Trading-Lab --force
 ```
 
 Your `trader\` and `data\` folders are not touched.
 
-Open that folder in Google Antigravity, start a new chat, and run `/trader-news BBCA`.
-
-**(b) Antigravity CLI (`agy`)**
-
-```powershell
-agy plugin install https://github.com/Dhkysf/Trader-Skill-ID
-```
+Open that folder in your agent, start a new chat, and run `/trader-news BBCA` (see the table below for how each agent invokes skills).
 
 Requires Python 3.8 or newer. Nothing to pip install.
 
@@ -160,7 +154,7 @@ Market rules live in `skills\trader-core\markets\`, never hardcoded in scripts:
 
 **Not financial advice.** This software reads public data and does arithmetic. It does not know your situation and cannot predict the future. Most people who day trade lose money. You can lose money. Decide for yourself, and consult a licensed professional if you need advice.
 
-**No trade goes through until you say yes.** Only `/trader-broker` prepares order tickets, and only after `/trader-risk` passes that exact order and you type `yes` for it in the chat. Orders are always manual: you enter them in your broker app or platform yourself. Set any brokerage tool permission to `ask` in Antigravity, never `allow`, and never use Turbo mode in a trading workspace.
+**No trade goes through until you say yes.** Only `/trader-broker` prepares order tickets, and only after `/trader-risk` passes that exact order and you type `yes` for it in the chat. Orders are always manual: you enter them in your broker app or platform yourself. Set any brokerage tool permission to `ask` in your agent, never `allow` / auto-approve, and never enable auto-run mode in a trading workspace.
 
 **Paper first.** `"paper": true` and `"broker": "manual"` are the defaults in both `config.example.json` and `config.fx.example.json`.
 

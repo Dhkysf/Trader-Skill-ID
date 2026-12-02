@@ -93,7 +93,8 @@ class Repo(unittest.TestCase):
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as fh:
             readme_id = " ".join(fh.read().split())
         self.assertTrue(readme_id.startswith("# Trader Skill ID English: [README.en.md](README.en.md)"))
-        for line in (".agents\\skills",
+        for line in ("## Instalasi",
+                     ".agents\\skills",
                      "agy plugin install https://github.com/Dhkysf/Trader-Skill-ID",
                      "## Data dan keterlambatan",
                      "## Aturan berubah",
@@ -109,7 +110,7 @@ class Repo(unittest.TestCase):
         with open(os.path.join(ROOT, "README.en.md"), encoding="utf-8") as fh:
             readme_en = " ".join(fh.read().split())
         self.assertTrue(readme_en.startswith("# Trader Skill ID Bahasa Indonesia: [README.md](README.md)"))
-        for line in ("## Install (Google Antigravity)",
+        for line in ("## Install",
                      ".agents\\skills",
                      "agy plugin install https://github.com/Dhkysf/Trader-Skill-ID",
                      "## Data and delay",
@@ -122,6 +123,14 @@ class Repo(unittest.TestCase):
             self.assertIn(line, readme_en)
         for s in SKILLS:
             self.assertIn("/" + s, readme_en, s)
+
+    def test_readme_intro_is_agent_neutral(self):
+        for name in ("README.md", "README.en.md"):
+            with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
+                head = "\n".join(fh.read().splitlines()[:10]).lower()
+            if "antigravity" in head:
+                self.assertIn("claude code", head, name)
+                self.assertIn("openai codex", head, name)
 
     def test_no_em_dashes_and_no_personal_email(self):
         for path in every_text_file():
