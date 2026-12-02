@@ -1261,8 +1261,11 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         "verdict": verdict(mc),
         "verdict_notes": verdict_notes(mc),
         "warnings": warn,
-        "note": ("A simulation built from %s's own last %d full sessions. It is not a prediction: earnings, "
-                 "news and halts can do things those sessions never did. Same seed, same numbers." % (sym, len(sessions))),
+        "note": ("A simulation built from %s's own last %d full sessions. It is not a prediction: %s "
+                 "can do things those sessions never did. Same seed, same numbers."
+                 % (sym, len(sessions),
+                    "economic data releases, central bank news and spread spikes" if market.is_fx(prof)
+                    else "earnings, news and halts")),
     }
 
 
@@ -1334,7 +1337,10 @@ def report(doc):
                         ", ".join(x["date"] for x in doc["data"]["short_sessions_left_out"])))
     if doc.get("data", {}).get("delay_notice"):
         lines.append(doc["data"]["delay_notice"])
-    lines.append("Fewer than %d full sessions means no verdict." % MIN_SESSIONS)
+    if market.is_fx(prof) and m["pool_sessions"] >= MIN_SESSIONS:
+        lines.append("Based on %d full sessions." % m["pool_sessions"])
+    else:
+        lines.append("Fewer than %d full sessions means no verdict." % MIN_SESSIONS)
     lines.append(doc["note"] + " Repeat this run with --seed %d." % m["seed"])
     return lines
 
