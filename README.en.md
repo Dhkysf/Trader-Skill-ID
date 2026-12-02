@@ -38,7 +38,7 @@ No order goes through until you say yes. Orders are always manual, with paper tr
 
 Shared module: `/trader-core` - market rules, trading hours, holidays, and tick rounding from `markets/*.json`.
 
-Current version: 0.2.0 - see [CHANGELOG.md](CHANGELOG.md).
+Current version: 0.2.1 - see [CHANGELOG.md](CHANGELOG.md).
 
 ## Install (Google Antigravity)
 

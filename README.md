@@ -38,7 +38,7 @@ Tidak ada order yang berjalan tanpa persetujuan Anda. Semua order selalu manual,
 
 Modul bersama: `/trader-core` - aturan pasar, jam bursa, hari libur, dan pembulatan tick dari `markets/*.json`.
 
-Versi saat ini: 0.2.0 - lihat [CHANGELOG.md](CHANGELOG.md).
+Versi saat ini: 0.2.1 - lihat [CHANGELOG.md](CHANGELOG.md).
 
 ## Instalasi (Google Antigravity)
 

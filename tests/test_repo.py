@@ -68,7 +68,7 @@ class Repo(unittest.TestCase):
         self.assertEqual(plugin["$schema"], "https://antigravity.google/schemas/v1/plugin.json")
         self.assertEqual(plugin["name"], "trader-skill-id")
         self.assertEqual(plugin["displayName"], "Trader Skill ID")
-        self.assertEqual(plugin["version"], "0.2.0")
+        self.assertEqual(plugin["version"], "0.2.1")
         self.assertIsInstance(plugin["description"], str)
         self.assertGreater(len(plugin["description"]), 20)
         self.assertEqual(plugin["author"]["name"], "Dhkysf")
@@ -81,13 +81,13 @@ class Repo(unittest.TestCase):
         with open(os.path.join(ROOT, ".claude-plugin", "marketplace.json"), encoding="utf-8") as fh:
             mkt = json.load(fh)
         self.assertEqual(plugin["name"], "trader-skill-id")
-        self.assertEqual(plugin["version"], "0.2.0")
+        self.assertEqual(plugin["version"], "0.2.1")
         self.assertEqual(plugin["skills"], "./skills")
         self.assertEqual(mkt["name"], "trader-skill-id")
         self.assertEqual(len(mkt["plugins"]), 1)
         self.assertEqual(mkt["plugins"][0]["name"], "trader-skill-id")
         self.assertEqual(mkt["plugins"][0]["source"], "./")
-        self.assertEqual(mkt["plugins"][0]["version"], "0.2.0")
+        self.assertEqual(mkt["plugins"][0]["version"], "0.2.1")
 
     def test_readme_carries_the_reel_copy(self):
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as fh:
