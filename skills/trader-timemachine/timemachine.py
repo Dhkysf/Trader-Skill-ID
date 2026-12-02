@@ -462,18 +462,43 @@ def split_sessions(bars):
     return days
 
 
-def full_sessions(days, before, p=None):
+def _fx_min_start(prof, plan, rule, d, d_sm):
+    """Earliest slot a forex session needs so late Sunday starts still count."""
+    if rule and rule.get("setup") == "orb":
+        if rule.get("orb_session"):
+            open_dt = market.orb_session_open(prof, rule["orb_session"], datetime.date.fromisoformat(d))
+            rs_min = _session_start_min(d_sm, open_dt.hour * 60 + open_dt.minute)
+            return d_sm["by_min"].get(rs_min) if rs_min is not None else None
+        if rule.get("range_start"):
+            rs_min = _session_start_min(d_sm, parse_clock(rule["range_start"], "range_start", p=prof))
+            return d_sm["by_min"].get(rs_min) if rs_min is not None else None
+        return 0
+    if rule and rule.get("setup") == "range":
+        return max(0, int(plan["entry_bar"]) - int(rule.get("base_bars") or 12))
+    return int(plan["entry_bar"])
+
+
+def full_sessions(days, before, p=None, min_start=None):
     """Full sessions strictly before the plan's date, oldest first,
     and the short ones that were left out (half days, gaps)."""
     prof = p or _IDX
+    is_fx = market.is_fx(prof)
     full, short = [], []
     for d in sorted(days):
         if d >= before:
             continue
         s = days[d]
-        need = slot_map(prof, d)["total"]
+        d_sm = slot_map(prof, d)
+        need = d_sm["total"]
         if need > 0 and len(s) == need:
             full.append((d, [s[i] for i in range(need)]))
+        elif is_fx and min_start is not None and need > 0 and s:
+            first = min(s)
+            req = min_start(d, d_sm) if callable(min_start) else min_start
+            if req is not None and first <= req and len(s) == need - first and all(i in s for i in range(first, need)):
+                full.append((d, [s.get(i) for i in range(need)]))
+            else:
+                short.append({"date": d, "bars": len(s)})
         else:
             short.append({"date": d, "bars": len(s)})
     return full, short
@@ -491,6 +516,8 @@ def build_pool(sessions, p=None, plan_date=None):
     for d, D in sessions:
         d_sm = slot_map(prof, d)
         for i in range(1, d_sm["total"]):
+            if D[i] is None or D[i - 1] is None:
+                continue
             pc = D[i - 1]["c"]
             if pc <= 0:
                 continue
@@ -680,6 +707,8 @@ def history_replay(sessions, rule, last, side="buy", p=None, until_min=None, sym
             for i in range(lo_k, hi_k + 1):
                 if i - n < 0 or i >= len(D):
                     continue
+                if any(D[j] is None for j in range(i - n, i + 1)):
+                    continue
                 if d_slots[i] - d_slots[i - n] != n * 5:
                     continue
                 bh = max(D[j]["h"] for j in range(i - n, i))
@@ -693,7 +722,7 @@ def history_replay(sessions, rule, last, side="buy", p=None, until_min=None, sym
             if kk is None:
                 continue
             e = _tick_nearest(prof, D[kk]["c"], symbol=symbol)
-            bars_to_e = D[:kk + 1]
+            bars_to_e = [b for b in D[:kk + 1] if b is not None]
             s = rule_stop(rule, trig_bh, trig_bl, e, long, p=prof, symbol=symbol, bars_to_entry=bars_to_e)
             risk = (e - s) if long else (s - e)
             if risk <= 0:
@@ -701,12 +730,16 @@ def history_replay(sessions, rule, last, side="buy", p=None, until_min=None, sym
             t = _tick_nearest(prof, e + rule["target_r"] * risk if long else e - rule["target_r"] * risk, symbol=symbol)
             oc = None
             for b in D[kk + 1:d_last + 1]:
+                if b is None:
+                    continue
                 if (b["l"] <= s) if long else (b["h"] >= s):
                     oc = "stop"
                     break
                 if (b["h"] >= t) if long else (b["l"] <= t):
                     oc = "target"
                     break
+            if D[d_last] is None:
+                continue
             cl = D[d_last]["c"]
             R = ((t - e) if long else (e - t)) / risk if oc == "target" else -1.0 if oc == "stop" else \
                 ((cl - e) if long else (e - cl)) / risk
@@ -743,6 +776,8 @@ def history_replay(sessions, rule, last, side="buy", p=None, until_min=None, sym
         else:
             d_start = 0
         if d_start is None or d_last < d_start + n:
+            continue
+        if any(D[j] is None for j in range(d_start, d_last + 1)):
             continue
         oh, ol = opening_range(D, n, start=d_start)
         kk = next((i for i in range(d_start + n, d_last + 1) if (D[i]["c"] > oh if long else D[i]["c"] < ol)), None)
@@ -1164,12 +1199,15 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
     if not eb["l"] - tol <= plan["entry"] <= eb["h"] + tol:
         warn.append("the plan's entry %s is outside that bar's range %s to %s"
                     % (_px(plan["entry"], prof, sym), _px(eb["l"], prof, sym), _px(eb["h"], prof, sym)))
-    sessions, short = full_sessions(days, plan["date"], p=prof)
+    rule = resolve_rule(plan, entry_day, p=prof)
+    min_start = (lambda d, d_sm: _fx_min_start(prof, plan, rule, d, d_sm)) if market.is_fx(prof) else None
+    sessions, short = full_sessions(days, plan["date"], p=prof, min_start=min_start)
     if len(sessions) < MIN_SESSIONS:
         raise TMError("only %d full session(s) of %s before %s in the data; the time machine needs at least %d"
                       % (len(sessions), sym, plan["date"], MIN_SESSIONS))
     pool = build_pool(sessions, p=prof, plan_date=plan["date"])
-    if any(not pool[idx] for idx in range(1, sm["total"])):
+    need_range = range(max(1, k + 1 - window), min(sm["total"], last + window + 1)) if market.is_fx(prof) else range(1, sm["total"])
+    if any(not pool[idx] for idx in need_range):
         raise TMError("not enough matching sessions to fill every slot for %s" % plan["date"])
     ar_band = None
     ref_close = None
@@ -1196,7 +1234,6 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
               band_times=[clock24(sm["slots"][j] + 5) for j in range(k, last + 1)])
     if ar_band is not None:
         mc["ar_band"] = {"low": ar_band[0], "high": ar_band[1], "ref": float(ref_close)}
-    rule = resolve_rule(plan, entry_day, p=prof)
     plan_out = {kk: v for kk, v in plan.items() if v is not None}
     if rule:
         plan_out["stop_rule"] = rule["stop_rule"]
