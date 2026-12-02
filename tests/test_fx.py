@@ -883,7 +883,7 @@ class FxPipelineTest(unittest.TestCase):
             r_ex_rng = run("trader-exit", "exit.py", ["plan", "--from", "trader/entry.json", "--now", "2026-11-26 10:30", "--write"])
             self.assertEqual(r_ex_rng.returncode, 0, r_ex_rng.stderr)
             _check_json_safe(["run", "--plan", "trader/plan.json", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--seed", "19"])
-            r_ex_atr = run("trader-exit", "exit.py", ["plan", "--from", "trader/entry.json", "--stop", "atr:1.5", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--write"])
+            r_ex_atr = run("trader-exit", "exit.py", ["plan", "--from", "trader/entry.json", "--stop", "atr:3", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--write"])
             self.assertEqual(r_ex_atr.returncode, 0, r_ex_atr.stderr)
             _check_json_safe(["run", "--plan", "trader/plan.json", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--seed", "19"])
 
