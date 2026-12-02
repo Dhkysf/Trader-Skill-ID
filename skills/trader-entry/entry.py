@@ -405,6 +405,33 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         pdec = max(2, market.price_decimals(prof, symbol=sym))
     else:
         pdec = max(2, market.price_decimals(prof))
+    is_auto = str(side or "buy").lower() == "auto"
+    if is_auto:
+        rb = evaluate(chart, now_utc, setup=setup, or_minutes=or_minutes, interval=interval, level=level,
+                      min_volume_x=min_volume_x, cfg=cfg, p=p, side="buy", session_name=session_name,
+                      base_bars=base_bars, min_range=min_range, max_range=max_range, fresh_min=fresh_min)
+        rs = evaluate(chart, now_utc, setup=setup, or_minutes=or_minutes, interval=interval, level=level,
+                      min_volume_x=min_volume_x, cfg=cfg, p=p, side="sell", session_name=session_name,
+                      base_bars=base_bars, min_range=min_range, max_range=max_range, fresh_min=fresh_min)
+        tb, ts = rb.get("trigger"), rs.get("trigger")
+        if tb and ts:
+            if tb["bar_index"] == ts["bar_index"]:
+                rb["status"] = "waiting"
+                rb["trigger"] = None
+                rb["side_tie"] = {"buy": rb.get("reason", ""), "sell": rs.get("reason", "")}
+                rb["reason"] = "both buy and sell triggered on the same bar; pass --side buy or --side sell"
+                return rb
+            chosen = rs if ts["bar_index"] > tb["bar_index"] else rb
+            chosen["side_auto"] = True
+            return chosen
+        if tb or ts:
+            chosen = ts and rs or rb
+            chosen["side_auto"] = True
+            return chosen
+        if rb.get("reason") != rs.get("reason"):
+            rb["both_sides"] = {"buy": rb.get("reason", ""), "sell": rs.get("reason", "")}
+            rb["side_auto"] = True
+        return rb
     is_short = str(side or "buy").lower() in ("sell", "short")
     norm_side = "sell" if is_short else "buy"
     cal_years = tuple(prof.get("calendar_years") or ())
@@ -811,7 +838,14 @@ def describe(res):
             _px(res["base_low"], p, symbol=res["symbol"])))
     label = PHASE_LABEL.get(res["phase"]) or LABEL.get(res["status"], res["status"].upper())
     t = res.get("trigger")
-    if t:
+    if res.get("side_tie"):
+        tie = res["side_tie"]
+        out.append("TRIGGERED TIE (both sides on the same bar; pass --side buy or --side sell):")
+        out.append("  buy:  %s." % tie["buy"])
+        out.append("  sell: %s." % tie["sell"])
+    elif t:
+        if res.get("side_auto"):
+            out.append("Side: %s (most recent trigger; pass --side to force one side)" % res["side"])
         delay_note = ("; data about %d min late" % delay_min) if delay_min > 0 else ""
         is_short = res.get("side") == "sell"
         dir_w = "below" if is_short else "above"
@@ -844,7 +878,13 @@ def describe(res):
             out.append("Next: set the stop and target BEFORE you %s: /trader-exit "
                        "(exit.py plan --from trader/entry.json)." % act_w)
     else:
-        out.append("%s  %s." % (label, res["reason"]))
+        if res.get("both_sides"):
+            bs = res["both_sides"]
+            out.append("%s (both sides; pass --side to force one side):" % label)
+            out.append("  buy:  %s." % bs["buy"])
+            out.append("  sell: %s." % bs["sell"])
+        else:
+            out.append("%s  %s." % (label, res["reason"]))
         f = res.get("forming")
         if res.get("lag_note") and res["status"] == "waiting":
             out.append(res["lag_note"] + ".")
@@ -1038,7 +1078,7 @@ def watch_loop(provider, clock, sleep, emit, opts, every=30, until=None, max_err
 
 # ---------------------------------------------------------------- commands
 
-def _opts(a, cfg):
+def _opts(a, cfg, allow_auto=False):
     p = market.from_config(cfg)
     if a.side in ("sell", "short"):
         if not market.allows_short(p, cfg):
@@ -1046,6 +1086,8 @@ def _opts(a, cfg):
                 raise EntryError("v2 plans longs only: no short entries. Watch for a buy (--side buy) instead.")
             raise EntryError('short selling is off in config (set "allow_short": true to watch a short).')
         side = "sell"
+    elif a.side is None and allow_auto and market.is_fx(p) and market.allows_short(p, cfg) and a.setup in ("orb", "range"):
+        side = "auto"
     else:
         side = "buy"
     if a.setup == "orb" and a.level is not None:
@@ -1082,7 +1124,7 @@ def _load(a, sym, now, p=None):
 def cmd_check(a):
     cfg = read_config(a.config)
     p = market.from_config(cfg)
-    opts = _opts(a, cfg)
+    opts = _opts(a, cfg, allow_auto=True)
     sym = market.base_symbol(p, a.symbol)
     chart, now = _load(a, sym, parse_now(a.now, p=p) if a.now else None, p=p)
     res = evaluate(chart, now, **opts)
@@ -1101,7 +1143,7 @@ def cmd_check(a):
 def cmd_watch(a):
     cfg = read_config(a.config)
     p = market.from_config(cfg)
-    opts = _opts(a, cfg)
+    opts = _opts(a, cfg, allow_auto=True)
     sym = market.base_symbol(p, a.symbol)
     if a.every <= 0:
         raise EntryError("--every must be above 0 seconds")
@@ -1157,6 +1199,9 @@ def cmd_watchlist(a):
     for i, h in enumerate(hits):
         sym = market.base_symbol(p, h["symbol"])
         o = dict(opts)
+        if a.side is None and h.get("side") in ("buy", "sell"):
+            if h["side"] == "buy" or market.allows_short(p, cfg):
+                o["side"] = h["side"]
         if a.setup == "level" and o["level"] is None:
             o["level"] = h.get("level")
         try:
@@ -1206,7 +1251,7 @@ def main(argv=None):
         p.add_argument("--interval", choices=["5m", "1m"], default="5m")
         p.add_argument("--level", type=float, help="the price to close above (--setup level)")
         p.add_argument("--min-volume-x", type=float, help="trigger bar volume vs the range bars' average")
-        p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="buy/long or sell/short (when market allows)")
+        p.add_argument("--side", default=None, choices=["buy", "long", "sell", "short"], help="buy/long or sell/short (when market allows)")
         p.add_argument("--session", choices=["london", "newyork"], help="ORB session open (fx: london or newyork)")
         p.add_argument("--now", help='pretend it is this WIB time, e.g. "2026-11-23 09:35"')
         p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON (.json/.json.gz) or a folder")

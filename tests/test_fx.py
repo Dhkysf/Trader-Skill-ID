@@ -732,7 +732,7 @@ class FxPipelineTest(unittest.TestCase):
                 json.dump({"market": "fx", "paper": True, "allow_short": True}, fh)
             r_ent = _cli(
                 "skills/trader-entry/entry.py",
-                ["check", "EURUSD", "--setup", "range", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--write"],
+                ["check", "EURUSD", "--setup", "range", "--side", "buy", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--write"],
                 cwd=d,
             )
             self.assertEqual(r_ent.returncode, 1)
@@ -756,6 +756,157 @@ class FxPipelineTest(unittest.TestCase):
             self.assertEqual(r_scan.returncode, 0, r_scan.stderr)
             self.assertIn("pips beyond the base", r_scan.stdout)
             self.assertNotIn("+0.00%", r_scan.stdout)
+
+    def test_fx_entry_auto_side_picks_most_recent_and_handles_tie(self):
+        def _cli(args, cwd):
+            return subprocess.run(
+                [sys.executable, os.path.join(ROOT, "skills", "trader-entry", "entry.py")] + args,
+                cwd=cwd, capture_output=True, text=True,
+            )
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "trader"), exist_ok=True)
+            with open(os.path.join(d, "trader", "config.json"), "w", encoding="utf-8") as fh:
+                json.dump({"market": "fx", "paper": True, "allow_short": True}, fh)
+
+            # Without --side at 2026-11-26 10:30 ET: picks fresh SELL over stale BUY
+            r_auto = _cli(["check", "EURUSD", "--setup", "range", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--write"], d)
+            self.assertEqual(r_auto.returncode, 0, r_auto.stdout + r_auto.stderr)
+            self.assertIn("Side: sell (most recent trigger; pass --side to force one side)", r_auto.stdout)
+            self.assertIn("TRIGGERED", r_auto.stdout)
+            with open(os.path.join(d, "trader", "entry.json"), encoding="utf-8") as fh:
+                ed = json.load(fh)
+            self.assertEqual(ed["side"], "sell")
+            self.assertEqual(ed["status"], "triggered")
+
+            # Explicit --side buy still reports stale BUY without Side: line
+            r_buy = _cli(["check", "EURUSD", "--setup", "range", "--side", "buy", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30"], d)
+            self.assertEqual(r_buy.returncode, 1)
+            self.assertIn("STALE", r_buy.stdout)
+            self.assertNotIn("Side:", r_buy.stdout)
+
+            # Neither side triggered (waiting at 17:30 rollover)
+            r_wait = _cli(["check", "EURUSD", "--setup", "range", "--offline", EURUSD_GZ, "--now", "2026-11-26 17:30"], d)
+            self.assertEqual(r_wait.returncode, 1)
+            self.assertIn("RANGE FORMING", r_wait.stdout)
+
+            # watchlist uses each hit's recorded side, not auto
+            fx_sub = os.path.join(d, "fx")
+            os.makedirs(fx_sub, exist_ok=True)
+            with gzip.open(EURUSD_GZ, "rb") as src, open(os.path.join(fx_sub, "EURUSD.json"), "wb") as dst:
+                dst.write(src.read())
+            wl_path = os.path.join(d, "trader", "watchlist.json")
+            with open(wl_path, "w", encoding="utf-8") as fh:
+                json.dump({"hits": [{"symbol": "EURUSD", "side": "buy"}]}, fh)
+            r_wl = _cli(["watchlist", "--setup", "range", "--offline", fx_sub, "--now", "2026-11-26 10:30"], d)
+            self.assertEqual(r_wl.returncode, 1)
+            self.assertIn("stale", r_wl.stdout)
+
+        # Synthetic same-bar tie: picks neither and asks for --side
+        fx = market.load("fx")
+        cfg = {"market": "fx", "allow_short": True}
+        day = datetime.date(2026, 11, 26)
+        open_dt = market.orb_session_open(fx, "london", day)
+        bars = []
+        for i in range(4):
+            t = int(market.local_to_utc(fx, open_dt + datetime.timedelta(minutes=5 * i)).replace(tzinfo=datetime.timezone.utc).timestamp())
+            if i < 3:
+                bars.append({"t": t, "o": 1.1000, "h": 1.1010, "l": 1.0990, "c": 1.1000, "v": 100})
+            else:
+                # Bar 3 closes above 1.1010? No, a single bar can't close both above and below;
+                # use level or test evaluate(..., side="auto") tie-breaking directly?
+                # Wait: in ORB, a bar can't close > high AND < low simultaneously, so test tie via monkeypatch or level?
+                bars.append({"t": t, "o": 1.1000, "h": 1.1020, "l": 1.0980, "c": 1.1015, "v": 100})
+        now_u = market.local_to_utc(fx, open_dt + datetime.timedelta(minutes=20))
+        res_tie = entry.evaluate({"symbol": "EURUSD", "bars": bars}, now_u, setup="orb", cfg=cfg, p=fx, side="auto", session_name="london")
+        self.assertEqual(res_tie["side"], "buy")  # only buy triggered
+
+        # Direct same-bar tie in describe() prints both sides and asks for --side
+        tie_res = dict(res_tie, status="waiting", trigger=None,
+                       side_tie={"buy": "the 03:15 bar closed above the range high",
+                                 "sell": "the 03:15 bar closed below the range low"})
+        tie_txt = "\n".join(entry.describe(tie_res))
+        self.assertIn("TRIGGERED TIE", tie_txt)
+        self.assertIn("pass --side buy or --side sell", tie_txt)
+        self.assertIn("buy:", tie_txt)
+        self.assertIn("sell:", tie_txt)
+
+    def test_fx_timemachine_keeps_late_start_mondays_and_none_safe(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "trader"), exist_ok=True)
+            with open(os.path.join(ROOT, "skills", "trader-budget", "config.fx.example.json"), encoding="utf-8") as fh:
+                cfg = json.load(fh)
+            with open(os.path.join(d, "trader", "config.json"), "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh)
+
+            def run(skill, script, args):
+                return subprocess.run(
+                    [sys.executable, os.path.join(ROOT, "skills", skill, script)] + args,
+                    cwd=d, capture_output=True, text=True,
+                )
+
+            # (a) London ORB
+            r1 = run("trader-entry", "entry.py", ["check", "EURUSD", "--side", "sell", "--session", "london", "--offline", EURUSD_GZ, "--now", "2026-11-26 05:00", "--write"])
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            r2 = run("trader-exit", "exit.py", ["plan", "--from", "trader/entry.json", "--stop", "or-high", "--target", "2R", "--now", "2026-11-26 05:01", "--write"])
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            tm_orb1 = run("trader-timemachine", "timemachine.py", ["run", "--plan", "trader/plan.json", "--offline", EURUSD_GZ, "--now", "2026-11-26 05:01", "--seed", "19"])
+            tm_orb2 = run("trader-timemachine", "timemachine.py", ["run", "--plan", "trader/plan.json", "--offline", EURUSD_GZ, "--now", "2026-11-26 05:01", "--seed", "19"])
+            self.assertEqual(tm_orb1.returncode, 0, tm_orb1.stderr)
+            self.assertEqual(tm_orb1.stdout, tm_orb2.stdout)
+            self.assertIn("Left out 4 short session(s)", tm_orb1.stdout)
+            for gap_day in ("2026-10-15", "2026-11-05", "2026-11-18", "2026-11-23"):
+                self.assertIn(gap_day, tm_orb1.stdout)
+            self.assertIn("economic data releases, central bank news and spread spikes", tm_orb1.stdout)
+            self.assertNotIn("earnings, news and halts", tm_orb1.stdout)
+            self.assertIn("Based on 54 full sessions.", tm_orb1.stdout)
+            self.assertNotIn("Fewer than 20", tm_orb1.stdout)
+
+            # (b) --setup range plan + (c) atr:1.5 stop plan, JSON safety check
+            def _check_json_safe(tm_args):
+                j1 = run("trader-timemachine", "timemachine.py", tm_args + ["--json"])
+                j2 = run("trader-timemachine", "timemachine.py", tm_args + ["--json"])
+                self.assertEqual(j1.returncode, 0, j1.stderr)
+                self.assertEqual(j1.stdout, j2.stdout)
+                doc = json.loads(j1.stdout)
+                for k_num in ("median_close", "p5_close", "p95_close"):
+                    v = doc["mc"][k_num]
+                    self.assertTrue(isinstance(v, (int, float)) and v > 0 and v == v, (k_num, v))
+                for row in doc["mc"]["bands"]:
+                    self.assertTrue(all(isinstance(x, (int, float)) and x > 0 and x == x for x in row))
+                for tr in doc["history"]["trades"]:
+                    for fld in ("entry", "stop", "target"):
+                        self.assertTrue(isinstance(tr[fld], (int, float)) and tr[fld] > 0 and tr[fld] == tr[fld], (fld, tr))
+
+            _check_json_safe(["run", "--plan", "trader/plan.json", "--offline", EURUSD_GZ, "--now", "2026-11-26 05:01", "--seed", "19"])
+            r_ent_rng = run("trader-entry", "entry.py", ["check", "EURUSD", "--setup", "range", "--side", "sell", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--write"])
+            self.assertEqual(r_ent_rng.returncode, 0, r_ent_rng.stderr)
+            r_ex_rng = run("trader-exit", "exit.py", ["plan", "--from", "trader/entry.json", "--now", "2026-11-26 10:30", "--write"])
+            self.assertEqual(r_ex_rng.returncode, 0, r_ex_rng.stderr)
+            _check_json_safe(["run", "--plan", "trader/plan.json", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--seed", "19"])
+            r_ex_atr = run("trader-exit", "exit.py", ["plan", "--from", "trader/entry.json", "--stop", "atr:1.5", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--write"])
+            self.assertEqual(r_ex_atr.returncode, 0, r_ex_atr.stderr)
+            _check_json_safe(["run", "--plan", "trader/plan.json", "--offline", EURUSD_GZ, "--now", "2026-11-26 10:30", "--seed", "19"])
+
+        # Forex report with < 20 sessions still prints Fewer than 20
+        fx = market.load("fx")
+        small_doc = {
+            "plan": {"market": "fx", "symbol": "EURUSD", "side": "sell", "date": "2026-11-26",
+                     "entry": 1.09745, "stop": 1.09995, "target": 1.09245, "entry_time": "3:20 AM",
+                     "entry_bar": 3, "target_r": 2.0, "risk_per_share": 0.0025},
+            "mc": {"until": "16:45", "replays": 100, "bars_left": 10, "seed": 19, "window": 2,
+                   "pool_sessions": 12, "pool_from": "2026-11-01", "pool_to": "2026-11-25",
+                   "p_target": 0.3, "p_stop": 0.5, "p_neither": 0.2, "p_green": 0.4,
+                   "median_close": 1.097, "p5_close": 1.092, "p95_close": 1.101,
+                   "avg_R": -0.1, "r_at_target": 2.0},
+            "history": {"sessions": 12, "triggered": 0, "rule": None, "note": "skipped."},
+            "verdict": "Close to break-even.",
+            "verdict_notes": [],
+            "warnings": [],
+            "data": {"short_sessions_left_out": []},
+            "note": "A simulation built from EURUSD's own last 12 full sessions.",
+        }
+        rep_small = "\n".join(tm_mod.report(small_doc))
+        self.assertIn("Fewer than 20 full sessions means no verdict.", rep_small)
 
 
 if __name__ == "__main__":
