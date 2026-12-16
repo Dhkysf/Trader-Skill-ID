@@ -92,6 +92,8 @@ def reconstruct_broker(state, cfg=None, p=None, usdidr=None):
                     "remaining_qty": qty,
                     "setup": rec.get("setup") or "unknown",
                 }
+            else:
+                pending.pop((sym, side), None)
             continue
 
         if st != "filled":
@@ -175,8 +177,8 @@ def _parse_num(raw, semicolon=False):
     if semicolon:
         if "," in s:
             s = s.replace(".", "").replace(",", ".")
-    elif s.count(".") > 1:
-        s = s.replace(".", "")
+        elif s.count(".") > 1:
+            s = s.replace(".", "")
     return _f(s)
 
 
@@ -202,6 +204,8 @@ def read_csv(path, p=None):
         trades = []
         for row in reader:
             norm = {k.strip().lower(): (v or "").strip() for k, v in row.items() if k}
+            if not any(norm.values()):
+                continue
             r_val = _parse_num(norm.get("r"), semicolon) if has_r else None
             pnl = _parse_num(norm.get("pnl"), semicolon) if "pnl" in cols else None
             risk = _parse_num(norm.get("risk"), semicolon) if "risk" in cols else None
@@ -283,7 +287,7 @@ def analyze(trades, trials=1):
         kelly_full, kelly_half = None, None
     elif wins and not losses:
         kelly_full, kelly_half = 1.0, 0.5
-    elif losses and not wins:
+    elif not wins:
         kelly_full, kelly_half = 0.0, 0.0
     else:
         kelly_full = quant.kelly(win_rate, payoff_b)

@@ -76,12 +76,15 @@ class JournalTest(unittest.TestCase):
             self.assertAlmostEqual(doc["avg_r"], 0.336667, places=4)
             self.assertAlmostEqual(doc["psr"], 0.901683, places=4)
 
-            # Also verify thousand-dot + decimal-comma (1.234,5) in pnl;risk mode
+            # Also verify thousand-dot + decimal-comma (1.234,5), thousand-dot int (1.000.000), and blank row skipping
             csv2 = os.path.join(d, "pnl_id.csv")
             with open(csv2, "w", encoding="utf-8") as fh:
-                fh.write("symbol;pnl;risk\nBBCA;1.234,5;1.000,0\n")
+                fh.write("symbol;pnl;risk\nBBCA;1.234,5;1.000,0\nBBRI;1.000.000;500.000,0\n;;;\n")
             trades = journal.read_csv(csv2)
+            self.assertEqual(len(trades), 2)
             self.assertAlmostEqual(trades[0]["r"], 1.2345, places=4)
+            self.assertAlmostEqual(trades[1]["r"], 2.0, places=4)
+            self.assertIsNone(journal._parse_num("1.2.3", semicolon=False))
 
     def test_broker_json_built_with_real_commands_idx(self):
         with tempfile.TemporaryDirectory() as d:
@@ -127,6 +130,13 @@ class JournalTest(unittest.TestCase):
             self.assertEqual(doc["trades"], 2)
             self.assertEqual(doc["skipped_no_stop"], 1)
             self.assertAlmostEqual(doc["win_rate"], 0.5, places=4)
+
+            with open(os.path.join(d, "trader", "state", "broker.json"), encoding="utf-8") as fh:
+                bstate = json.load(fh)
+            rebuilt = journal.reconstruct_broker(bstate, cfg=cfg)
+            self.assertAlmostEqual(rebuilt[0]["r"], 91500.0 / 88050.0, places=4)
+            self.assertAlmostEqual(rebuilt[1]["r"], -98813.0 / 98812.5, places=4)
+            self.assertAlmostEqual(doc["avg_r"], (rebuilt[0]["r"] + rebuilt[1]["r"]) / 2.0, places=4)
 
             # Filters: --setup orb, --symbol BBRI, --since 2026-11-24
             r_orb = _run_script("trader-journal", "journal.py", ["stats", "--setup", "orb", "--json"], d)
