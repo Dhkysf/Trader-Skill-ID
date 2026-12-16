@@ -593,11 +593,14 @@ def cmd_approve(a):
         return 1
     loss, stop = max_loss(order, p=p, cfg=cfg, rv=rv)
     plain_s = plain(order, p=p, cfg=cfg, rv=rv)
+    setup = (order.get("plan") or {}).get("setup") or order.get("setup")
     rec = {"at": local_iso(now, p=p), "date": today, "index": a.index, "fingerprint": fingerprint(order),
            "symbol": market.base_symbol(p, order.get("symbol")), "side": order.get("side"),
            "qty": order.get("qty"), "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
            "plain": plain_s, "status": "approved", "reply": a.reply,
            "paper": bool(cfg.get("paper", True)), "broker": "manual"}
+    if setup:
+        rec["setup"] = setup
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
     print("Recorded your yes for order %d: %s" % (a.index, plain_s))
@@ -632,7 +635,7 @@ def cmd_result(a):
     sym = market.base_symbol(p, rec.get("symbol"))
     new = {"at": local_iso(now, p=p), "date": today, "index": a.index, "fingerprint": fp, "symbol": sym,
            "side": rec["side"], "plain": rec["plain"], "status": a.status}
-    for k in ("qty", "kind", "max_loss", "stop"):
+    for k in ("qty", "kind", "max_loss", "stop", "setup"):
         if rec.get(k) is not None:
             new[k] = rec[k]
     if a.broker_id:
