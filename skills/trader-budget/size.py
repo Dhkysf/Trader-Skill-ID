@@ -1059,6 +1059,40 @@ def write_orders(path, orders, cfg, source="", now_utc=None):
 
 # ---------------------------------------------------------------- main
 
+def _journal_kelly_line(cfg, s, config_path, usdidr=None):
+    """Return one-line Kelly info from trader/state/broker.json if >= 30 closed R trades exist."""
+    broker_path = os.path.join(os.path.dirname(config_path) or "trader", "state", "broker.json")
+    if not os.path.isfile(broker_path):
+        return None
+    j_path = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "trader-journal", "journal.py"))
+    if not os.path.isfile(j_path):
+        return None
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("trader_journal", j_path)
+        jmod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(jmod)
+        with open(broker_path, encoding="utf-8") as fh:
+            state = json.load(fh)
+        p = market.from_config(cfg)
+        trades = jmod.reconstruct_broker(state, cfg, p=p, usdidr=usdidr)
+        res = jmod.analyze(trades)
+    except Exception:
+        return None
+    if res["trades"] < 30 or res["kelly_half"] is None:
+        return None
+    if res["kelly_half"] <= 0.0:
+        return "Kelly from your journal: your journal shows no edge yet: consider paper trading."
+    base = s.get("equity") or s.get("budget")
+    ml = s.get("max_loss_per_trade_usd")
+    if ml and base:
+        return ("Kelly from your journal: full %.1f %% / half %.1f %% of the account per trade; "
+                "your max_loss_per_trade is %.1f %%."
+                % (res["kelly_full"] * 100.0, res["kelly_half"] * 100.0, 100.0 * ml / base))
+    return ("Kelly from your journal: full %.1f %% / half %.1f %% of the account per trade."
+            % (res["kelly_full"] * 100.0, res["kelly_half"] * 100.0))
+
+
 def run_plan(a, cfg, cfg_notices=()):
     p = market.from_config(cfg)
     now = parse_now(a.now, p=p)
@@ -1109,6 +1143,9 @@ def run_plan(a, cfg, cfg_notices=()):
         print(json.dumps({"sizing": s, "orders": [order] if order else [], "notes": notes}, indent=2))
     else:
         print(plan_report(s, order, notes))
+        kline = _journal_kelly_line(cfg, s, a.config, usdidr=usdidr)
+        if kline:
+            print(kline)
         if order and a.write:
             print("Wrote 1 proposed bracket order to %s" % a.write)
     return 0 if order else 1

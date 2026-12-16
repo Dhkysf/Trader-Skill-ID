@@ -164,6 +164,89 @@ class JournalTest(unittest.TestCase):
         res_weak = journal.analyze(weak, trials=1)
         self.assertEqual(res_weak["verdict"], "no evidence of edge")
 
+    def test_timemachine_edge_line_and_budget_kelly_line(self):
+        tm_mod = load("trader-timemachine", "timemachine")
+        eurusd_gz = os.path.join(ROOT, "tests", "fixtures", "fx", "EURUSD=X-5m-60d-2026-11-27.json.gz")
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "trader", "state"), exist_ok=True)
+            with open(os.path.join(ROOT, "skills", "trader-budget", "config.fx.example.json"), encoding="utf-8") as fh:
+                fx_cfg = json.load(fh)
+            with open(os.path.join(d, "trader", "config.json"), "w", encoding="utf-8") as fh:
+                json.dump(fx_cfg, fh)
+            self.assertEqual(_run_script("trader-entry", "entry.py",
+                                         ["check", "EURUSD", "--side", "sell", "--session", "london",
+                                          "--offline", eurusd_gz, "--now", "2026-11-26 05:00", "--write"], d).returncode, 0)
+            self.assertEqual(_run_script("trader-exit", "exit.py",
+                                         ["plan", "--from", "trader/entry.json", "--stop", "or-high",
+                                          "--target", "2R", "--now", "2026-11-26 05:01", "--write"], d).returncode, 0)
+            r_tm = _run_script("trader-timemachine", "timemachine.py",
+                               ["run", "--plan", "trader/plan.json", "--offline", eurusd_gz,
+                                "--now", "2026-11-26 05:01", "--seed", "19", "--write"], d)
+            self.assertEqual(r_tm.returncode, 0, r_tm.stderr)
+            self.assertIn("Edge check (History, 47 trades): PSR", r_tm.stdout)
+            self.assertIn("trades needed.", r_tm.stdout)
+
+            with open(os.path.join(d, "trader", "timemachine.json"), encoding="utf-8") as fh:
+                tm_doc = json.load(fh)
+            tm_doc["history"]["trades"] = tm_doc["history"]["trades"][:9]
+            tm_doc["history"]["triggered"] = 9
+            self.assertNotIn("Edge check (History", "\n".join(tm_mod.report(tm_doc)))
+
+        # Budget Kelly info line: never changes lot size, only prints when >= 30 journal trades
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "trader", "state"), exist_ok=True)
+            cfg = {"market": "idx", "budget": 10000000, "max_loss_per_trade": 100000}
+            with open(os.path.join(d, "trader", "config.json"), "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh)
+            plan = {"symbol": "BBCA", "side": "buy", "setup": "orb", "date": "2026-11-26",
+                    "entry": 5875, "stop": 5825, "target": 5975, "entry_time": "9:25 AM"}
+            with open(os.path.join(d, "trader", "plan.json"), "w", encoding="utf-8") as fh:
+                json.dump(plan, fh)
+
+            r_no_j = _run_script("trader-budget", "size.py", ["--now", "2026-11-26 10:30", "--write"], d)
+            self.assertEqual(r_no_j.returncode, 0, r_no_j.stderr)
+            self.assertNotIn("Kelly from your journal:", r_no_j.stdout)
+            with open(os.path.join(d, "trader", "orders.json"), encoding="utf-8") as fh:
+                qty_no_j = json.load(fh)["orders"][0]["qty"]
+
+            def _make_broker(rs_list):
+                orders = []
+                for idx, rv in enumerate(rs_list, 1):
+                    orders.append({"status": "approved", "symbol": "BBCA", "side": "buy", "qty": "100",
+                                   "kind": "entry", "stop": 5825, "max_loss": 5000.0, "setup": "orb"})
+                    orders.append({"status": "filled", "symbol": "BBCA", "side": "buy", "qty": "100",
+                                   "price": 5875.0, "date": "2026-10-%02d" % ((idx - 1) % 28 + 1)})
+                    close_px = 5875.0 + rv * 50.0
+                    orders.append({"status": "filled", "symbol": "BBCA", "side": "sell", "qty": "100",
+                                   "price": close_px, "date": "2026-10-%02d" % ((idx - 1) % 28 + 1)})
+                return {"orders": orders}
+
+            # 29 trades -> no Kelly line
+            with open(os.path.join(d, "trader", "state", "broker.json"), "w", encoding="utf-8") as fh:
+                json.dump(_make_broker(GOLDEN_R[:29]), fh)
+            r_29 = _run_script("trader-budget", "size.py", ["--now", "2026-11-26 10:30"], d)
+            self.assertEqual(r_29.returncode, 0, r_29.stderr)
+            self.assertNotIn("Kelly from your journal:", r_29.stdout)
+
+            # 30 trades (positive edge) -> Kelly line printed, lot size identical
+            with open(os.path.join(d, "trader", "state", "broker.json"), "w", encoding="utf-8") as fh:
+                json.dump(_make_broker(GOLDEN_R), fh)
+            r_30 = _run_script("trader-budget", "size.py", ["--now", "2026-11-26 10:30", "--write"], d)
+            self.assertEqual(r_30.returncode, 0, r_30.stderr)
+            self.assertIn("Kelly from your journal: full ", r_30.stdout)
+            self.assertIn("your max_loss_per_trade is 1.0 %.", r_30.stdout)
+            with open(os.path.join(d, "trader", "orders.json"), encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["orders"][0]["qty"], qty_no_j)
+
+            # 30 losing trades -> paper trading warning, lot size identical
+            with open(os.path.join(d, "trader", "state", "broker.json"), "w", encoding="utf-8") as fh:
+                json.dump(_make_broker([-1.0] * 30), fh)
+            r_neg = _run_script("trader-budget", "size.py", ["--now", "2026-11-26 10:30", "--write"], d)
+            self.assertEqual(r_neg.returncode, 0, r_neg.stderr)
+            self.assertIn("your journal shows no edge yet: consider paper trading.", r_neg.stdout)
+            with open(os.path.join(d, "trader", "orders.json"), encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh)["orders"][0]["qty"], qty_no_j)
+
 
 if __name__ == "__main__":
     unittest.main()

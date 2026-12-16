@@ -82,6 +82,7 @@ _CORE = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__))
 if _CORE not in sys.path:
     sys.path.insert(0, _CORE)
 import market  # noqa: E402
+import quant  # noqa: E402
 
 UA = "Mozilla/5.0 (compatible; trader-skill-id/0.1; +https://github.com/Dhkysf/Trader-Skill-ID)"
 PAUSE = 0.5          # seconds between requests: be polite to free endpoints
@@ -1275,6 +1276,29 @@ def pc(x):
     return "%.1f %%" % (100.0 * x)
 
 
+def _history_edge_line(rs):
+    """One-line PSR/MinTRL edge check when History has >= 10 fired trades."""
+    n = len(rs)
+    if n < 10:
+        return None
+    sr = quant.sharpe(rs)
+    sk = quant.sample_skew(rs)
+    ku = quant.raw_kurtosis(rs)
+    if sr is None:
+        if statistics.mean(rs) <= 0.0:
+            return ("Edge check (History, %d trades): PSR 0.0 %% that the average R is above zero "
+                    "(need 97.5 %%); the average R is not above zero, so no number of trades proves an edge." % n)
+        return None
+    p = quant.psr(sr, n, sk, ku, benchmark=0.0)
+    if statistics.mean(rs) <= 0.0:
+        return ("Edge check (History, %d trades): PSR %.1f %% that the average R is above zero "
+                "(need 97.5 %%); the average R is not above zero, so no number of trades proves an edge."
+                % (n, p * 100.0))
+    m = quant.min_trl(sr, sk, ku, benchmark=0.0, confidence=0.95)
+    return ("Edge check (History, %d trades): PSR %.1f %% that the average R is above zero "
+            "(need 97.5 %%); about %d trades needed." % (n, p * 100.0, int(round(m))))
+
+
 def report(doc):
     p, m, h = doc["plan"], doc["mc"], doc["history"]
     prof = market.load(p["market"]) if p.get("market") else _IDX
@@ -1324,6 +1348,10 @@ def report(doc):
                          "those %d real sessions fired %d times: %d target, %d stop, %d neither. Average R %+.3f."
                          % (setup_desc, stop_words, ru["target_r"], h["sessions"], h["triggered"],
                             h["target"], h["stop"], h["close"], h["avg_R"]))
+            rs = [float(x["R"]) for x in (h.get("trades") or []) if x.get("R") is not None]
+            edge_line = _history_edge_line(rs)
+            if edge_line:
+                lines.append(edge_line)
         else:
             lines.append("History: the same rule never fired in those %d sessions." % h["sessions"])
     else:
