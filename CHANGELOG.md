@@ -3,6 +3,14 @@
 All notable changes to Trader Skill ID are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+- `trader-core/quant.py`: pure-Python stdlib quantitative statistics (skew, raw kurtosis, Sharpe, t-stat, PSR, expected max Sharpe, DSR, MinTRL, Kelly, drawdown, historical VaR/ES, profit factor, longest losing streak).
+- `trader-journal` (`journal.py stats`): FIFO trade reconstruction from `trader/state/broker.json` and CSV import (including `;` and Indonesian decimal commas) with edge-check verdict.
+- `trader-timemachine`: one-line PSR/MinTRL edge check after History when 10+ trades fired.
+- `trader-budget`: informational Kelly line from `trader-journal` when 30+ closed trades exist (never raises size).
+
 ## [0.2.1] - 2026-12-02
 
 ### Changed

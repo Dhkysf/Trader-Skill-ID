@@ -10,7 +10,7 @@ from _load import ROOT
 
 # v2, the day-trading pack: 9 agent skills plus shared trader-core
 SKILLS = ["trader-core", "trader-scanner", "trader-news", "trader-entry", "trader-exit", "trader-timemachine",
-          "trader-risk", "trader-budget", "trader-broker", "trader-alerts"]
+          "trader-risk", "trader-budget", "trader-broker", "trader-alerts", "trader-journal"]
 # skills on the way to an order carry the safety block
 ORDER_PATH = ["trader-scanner", "trader-entry", "trader-exit", "trader-timemachine", "trader-budget",
               "trader-risk", "trader-broker", "trader-alerts"]

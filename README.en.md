@@ -35,8 +35,9 @@ No order goes through until you say yes. Orders are always manual, with paper tr
 | `/trader-risk` | Risk Manager | IDX, Forex | Checks every order against your rules: PASS or BLOCK with reasons. |
 | `/trader-broker` | Order Executor | IDX, Forex | Renders manual order tickets and logs your explicit yes and fills. |
 | `/trader-alerts` | Price Alerts | IDX, Forex | Rings when a price, stop, target, opening bell, or flat-by time hits. |
+| `/trader-journal` | Journal & Edge | IDX, Forex | Rebuilds closed trades (FIFO) or reads CSV, then runs PSR/DSR/MinTRL edge checks and Kelly. |
 
-Shared module: `/trader-core` - market rules, trading hours, holidays, and tick rounding from `markets/*.json`.
+Shared module: `/trader-core` - market rules, trading hours, holidays, tick rounding (`markets/*.json`), and stdlib quant statistics (`quant.py`).
 
 Current version: 0.2.1 - see [CHANGELOG.md](CHANGELOG.md).
 
@@ -125,6 +126,7 @@ python skills\trader-risk\check.py
 python skills\trader-broker\ticket.py show
 python skills\trader-alerts\alerts.py add --from-plan
 python skills\trader-alerts\alerts.py check
+python skills\trader-journal\journal.py stats
 ```
 
 For a SELL hit, pass `--side sell` to `entry.py`.
@@ -169,6 +171,7 @@ Market rules live in `skills\trader-core\markets\`, never hardcoded in scripts:
 ## Credits
 
 Based on [Jakeschincariol/day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill) (MIT), upstream commit 3d0f4ef.
+Quantitative statistics in `trader-core/quant.py` are re-implemented in pure Python stdlib from [51bodila/quant-trading-math](https://github.com/51bodila/quant-trading-math) (MIT), Bailey & Lopez de Prado (2012, 2014), and Kelly (1956).
 
 ## License
 

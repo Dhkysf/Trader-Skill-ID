@@ -70,3 +70,12 @@ All market hours, holidays, early-close dates, DST rules (`nth_sunday: -1`
 supported for last Sunday of the month), tick size, lot size, currency, Yahoo
 symbol suffix, and data delay live in `markets/<name>.json` with source URLs
 and `checked` dates.
+
+## Quantitative statistics (`quant.py`)
+
+Pure-Python stdlib (`math`, `statistics.NormalDist`) implementations of:
+- `sample_skew`, `raw_kurtosis` (bias-corrected, matching `scipy` `bias=False`)
+- `sharpe`, `sharpe_tstat`, `psr`, `expected_max_sharpe`, `dsr`, `min_trl`
+- `kelly`, `max_drawdown_r`, `equity_curve`, `max_drawdown_equity`, `historical_var_es`, `profit_factor`, `longest_losing_streak`
+
+Re-implemented from `github.com/51bodila/quant-trading-math` (MIT), Bailey & Lopez de Prado (2012, 2014), and Kelly (1956).

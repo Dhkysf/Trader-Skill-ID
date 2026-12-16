@@ -35,8 +35,9 @@ Tidak ada order yang berjalan tanpa persetujuan Anda. Semua order selalu manual,
 | `/trader-risk` | Pemeriksa Risiko | IDX, Forex | Mengecek setiap order terhadap aturan Anda: PASS atau BLOCK dengan alasan. |
 | `/trader-broker` | Tiket Manual | IDX, Forex | Menampilkan tiket order manual, mencatat persetujuan "yes" dan hasil fill. |
 | `/trader-alerts` | Pengingat Harga | IDX, Forex | Berbunyi saat harga, stop, target, bel buka, atau waktu tutup tercapai. |
+| `/trader-journal` | Rekap & Uji Edge | IDX, Forex | Merekap transaksi tertutup (FIFO) atau CSV, lalu menguji edge (PSR/DSR/MinTRL) dan Kelly. |
 
-Modul bersama: `/trader-core` - aturan pasar, jam bursa, hari libur, dan pembulatan tick dari `markets/*.json`.
+Modul bersama: `/trader-core` - aturan pasar, jam bursa, hari libur, pembulatan tick (`markets/*.json`), serta statistik kuantitatif stdlib (`quant.py`).
 
 Versi saat ini: 0.2.1 - lihat [CHANGELOG.md](CHANGELOG.md).
 
@@ -125,6 +126,7 @@ python skills\trader-risk\check.py
 python skills\trader-broker\ticket.py show
 python skills\trader-alerts\alerts.py add --from-plan
 python skills\trader-alerts\alerts.py check
+python skills\trader-journal\journal.py stats
 ```
 
 Untuk sinyal SELL, tambahkan `--side sell` saat menjalankan `entry.py`.
@@ -169,6 +171,7 @@ Aturan pasar disimpan di `skills\trader-core\markets\`, bukan di dalam skrip:
 ## Kredit
 
 Berdasarkan [Jakeschincariol/day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill) (MIT), upstream commit 3d0f4ef.
+Statistik kuantitatif di `trader-core/quant.py` diimplementasikan ulang dalam Python stdlib dari [51bodila/quant-trading-math](https://github.com/51bodila/quant-trading-math) (MIT), Bailey & Lopez de Prado (2012, 2014), dan Kelly (1956).
 
 ## Lisensi
 
