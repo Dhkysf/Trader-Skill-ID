@@ -258,5 +258,34 @@ class JournalTest(unittest.TestCase):
                 self.assertEqual(json.load(fh)["orders"][0]["qty"], qty_no_j)
 
 
+    def test_min_trl_uses_luck_benchmark_with_trials(self):
+        with tempfile.TemporaryDirectory() as d:
+            csv_p = os.path.join(d, "r60.csv")
+            with open(csv_p, "w", encoding="utf-8") as fh:
+                fh.write("r\n")
+                for r in GOLDEN_R * 2:
+                    fh.write("%s\n" % r)
+            rj = _run_script("trader-journal", "journal.py", ["stats", "--csv", csv_p, "--trials", "5", "--json"], d)
+            self.assertEqual(rj.returncode, 0, rj.stderr)
+            doc = json.loads(rj.stdout)
+            self.assertEqual(doc["trades"], 60)
+            self.assertAlmostEqual(doc["psr"], 0.968258, places=4)
+            self.assertAlmostEqual(doc["expected_max_sharpe"], 0.155263, places=4)
+            self.assertAlmostEqual(doc["dsr"], 0.737062, places=4)
+            self.assertAlmostEqual(doc["min_trl"], 397.733, delta=1e-3)
+            self.assertEqual(doc["verdict"], "no evidence of edge")
+
+            rt = _run_script("trader-journal", "journal.py", ["stats", "--csv", csv_p, "--trials", "5"], d)
+            self.assertEqual(rt.returncode, 0, rt.stderr)
+            self.assertIn("MinTRL (95 %, vs luck benchmark of 5 trials): about 398 trades needed, you have 60", rt.stdout)
+
+        res_low = journal.analyze([{"r": r} for r in GOLDEN_R], trials=10)
+        self.assertIsNone(res_low["min_trl"])
+        self.assertIn(
+            "the Sharpe is not above the luck benchmark of 10 trials, so no number of trades proves an edge",
+            journal.format_report(res_low),
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

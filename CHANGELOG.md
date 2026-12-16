@@ -11,6 +11,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - `trader-timemachine`: one-line PSR/MinTRL edge check after History when 10+ trades fired.
 - `trader-budget`: informational Kelly line from `trader-journal` when 30+ closed trades exist (never raises size).
 
+### Fixed
+- `trader-journal`: `MinTRL` uses the luck benchmark (`expected_max_sharpe`, SR0) when `--trials` > 1 instead of 0.
+
 ## [0.2.1] - 2026-12-02
 
 ### Changed

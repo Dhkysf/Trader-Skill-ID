@@ -274,7 +274,8 @@ def analyze(trades, trials=1):
     p_psr = quant.psr(sr, n, sk, ku, benchmark=0.0)
     emax = quant.expected_max_sharpe(trials, 1.0 / math.sqrt(n - 1)) if (trials > 1 and n >= 2) else (0.0 if trials == 1 else None)
     p_dsr = quant.dsr(sr, n, n_trials=trials, skew=sk, kurtosis=ku) if trials > 1 else None
-    m_trl = quant.min_trl(sr, sk, ku, benchmark=0.0, confidence=0.95)
+    trl_bench = emax if (trials > 1 and emax is not None) else 0.0
+    m_trl = quant.min_trl(sr, sk, ku, benchmark=trl_bench, confidence=0.95)
     mdd_r = quant.max_drawdown_r(rs)
     mdd_eq = quant.max_drawdown_equity(quant.equity_curve(rs, 0.01))
     streak = quant.longest_losing_streak(rs)
@@ -359,7 +360,14 @@ def format_report(res, p=None, cfg=None):
     if res["trials"] > 1 and res["dsr"] is not None:
         lines.append("  DSR (%d trials, max noise SR %.3f): %.1f %% (need 97.5 %%)" % (
             res["trials"], res["expected_max_sharpe"], res["dsr"] * 100.0))
-    if res["min_trl"] is not None:
+    if res["trials"] > 1:
+        if res["min_trl"] is not None:
+            lines.append("  MinTRL (95 %%, vs luck benchmark of %d trials): about %.0f trades needed, you have %d" % (
+                res["trials"], res["min_trl"], n))
+        else:
+            lines.append("  MinTRL (95 %%, vs luck benchmark of %d trials): the Sharpe is not above the luck benchmark of %d trials, so no number of trades proves an edge" % (
+                res["trials"], res["trials"]))
+    elif res["min_trl"] is not None:
         lines.append("  MinTRL (95 %%): about %.0f trades needed, you have %d" % (res["min_trl"], n))
     else:
         lines.append("  MinTRL (95 %%): average R is not above zero, so no number of trades proves an edge")
