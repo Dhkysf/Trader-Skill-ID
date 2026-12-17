@@ -34,7 +34,7 @@ Tidak ada order yang berjalan tanpa persetujuan Anda. Semua order selalu manual,
 | `/trader-budget` | Pengatur Modal | IDX, Forex | Menghitung ukuran lot sesuai batas rugi maksimal per transaksi. |
 | `/trader-risk` | Pemeriksa Risiko | IDX, Forex | Mengecek setiap order terhadap aturan Anda: PASS atau BLOCK dengan alasan. |
 | `/trader-broker` | Tiket Manual | IDX, Forex | Menampilkan tiket order manual, mencatat persetujuan "yes" dan hasil fill. |
-| `/trader-autotrade` | Bridge MT5 Demo | Forex | Mengirim order forex yang sudah disetujui `"yes"` ke MetaTrader 5 (khusus akun demo) via file bridge. |
+| `/trader-autotrade` | Bridge MT5 Demo & Runner | Forex | Mengirim order forex ke MetaTrader 5 (khusus akun demo) via file bridge dan runner `autotrade.py` (`dry_run` / `demo`). |
 | `/trader-alerts` | Pengingat Harga | IDX, Forex | Berbunyi saat harga, stop, target, bel buka, atau waktu tutup tercapai. |
 | `/trader-journal` | Rekap & Uji Edge | IDX, Forex | Merekap transaksi tertutup (FIFO) atau CSV, lalu menguji edge (PSR/DSR/MinTRL) dan Kelly. |
 

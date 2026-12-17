@@ -37,6 +37,22 @@ python "<skill-dir>/bridge.py" sync
 python "<skill-dir>/bridge.py" resolve --index 1 --not-sent
 ```
 
+## Autotrade Runner (`autotrade.py`, Demo Only)
+
+Runs the existing pipeline (`entry -> exit -> timemachine -> budget -> risk -> bridge send`) on 5-minute bar closes without per-trade human `"yes"`, recording `approved_by: "autotrade"` with every gate value in `trader/state/broker.json`. Working files go under `trader/autotrade/` so manual `trader/entry.json`, `plan.json`, `orders.json`, and `risk.json` are never overwritten.
+
+```powershell
+python .agents\skills\trader-autotrade\autotrade.py run
+python .agents\skills\trader-autotrade\autotrade.py report
+python .agents\skills\trader-autotrade\autotrade.py replay --offline tests\fixtures\fx --date 2026-11-26 --bridge-dir C:\temp\bridge
+```
+
+- **Start**: run `python .agents\skills\trader-autotrade\autotrade.py run` in PowerShell and keep the window open (optional Windows Task Scheduler: start at `14:50` WIB on weekdays).
+- **Stop**: press `Ctrl+C` for a clean exit, or run `python .agents\skills\trader-autotrade\bridge.py stop` in an emergency (also closes open EA positions).
+- **Dry-run first**: keep `"mode": "dry_run"` in `trader/config.json` for at least one week, then switch to `"mode": "demo"`. No CLI flag can override `dry_run`.
+- **Default stop**: `orb` strategies default to `or-opposite` (`buy -> or-low`, `sell -> or-high`); `range` keeps its own default.
+- **Agent permissions**: the agent may start/stop the runner, run `report`, and read `trader/state/autotrade.jsonl`; the agent may **not** edit `trader/config.json`, edit strategies, or switch `mode`.
+
 ## Safety rules
 
 1. **Demo only (enforced twice).** `TraderSkillBridge.mq5` refuses to run on
@@ -80,8 +96,7 @@ python "<skill-dir>/bridge.py" resolve --index 1 --not-sent
 
 ## Out of scope
 
-- Automatic decision loop (Part 2), news/calendar brake (Part 3), live
-  accounts, and VPS hosting.
+- News/calendar brake (Part 3), live accounts, trailing stops, multiple positions, and MT5 bars from the EA.
 
 ## Agent notes
 
