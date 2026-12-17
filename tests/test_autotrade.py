@@ -1044,6 +1044,70 @@ class AutotradeRunnerTests(unittest.TestCase):
             ))
             trades = journal.reconstruct_broker(ticket.load_state(state_path), cfg=cfg, p=market.load("fx"))
             self.assertEqual(len(trades), 1)
+
+    def test_replay_log_is_quiet_and_has_hourly_heartbeat(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, _ = self._seed_at_ws(ws, bdir, mode="dry_run")
+            log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
+            autotrade.replay_day(
+                os.path.join(ROOT, "tests", "fixtures", "fx"), "2026-11-26", bdir,
+                config_path=cpath,
+                state_path=os.path.join(ws, "trader", "state", "broker.json"),
+                portfolio_path=os.path.join(ws, "trader", "portfolio.json"),
+                prices_path=os.path.join(ws, "trader", "prices.json"),
+                log_path=log_path,
+                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
+                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
+                work_dir=os.path.join(ws, "trader", "autotrade"),
+            )
+            with open(log_path, encoding="utf-8") as fh:
+                lines = [ln for ln in fh if ln.strip()]
+            self.assertLessEqual(len(lines), 36)
+            self.assertTrue(any("alive, no new trigger" in ln for ln in lines))
+
+    def test_refused_logged_once_per_trigger_bar(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, cfg = self._seed_at_ws(ws, bdir, extra_at={"edge_gate": {"min_history_trades": 20, "min_psr": 0.999, "min_avg_r": 0.0}})
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:20:15Z")
+            p = market.load("fx")
+            at = autotrade.load_and_validate_config(cpath)[2]
+            now_utc = datetime.datetime(2026, 11, 26, 8, 20, 15)
+            bar_start = int(datetime.datetime(2026, 11, 26, 8, 15, 0, tzinfo=datetime.timezone.utc).timestamp())
+            log_state = {}
+            kw = dict(
+                config_path=cpath,
+                state_path=os.path.join(ws, "trader", "state", "broker.json"),
+                portfolio_path=os.path.join(ws, "trader", "portfolio.json"),
+                prices_path=os.path.join(ws, "trader", "prices.json"),
+                log_path=os.path.join(ws, "trader", "state", "autotrade.jsonl"),
+                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
+                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
+                work_dir=os.path.join(ws, "trader", "autotrade"),
+                offline_dir=os.path.join(ROOT, "tests", "fixtures", "fx"),
+                log_state=log_state,
+            )
+            evs1 = autotrade.run_cycle(cfg, p, at, bdir, now_utc, bar_start, **kw)
+            evs2 = autotrade.run_cycle(cfg, p, at, bdir, now_utc, bar_start, **kw)
+            self.assertEqual(len(evs1), 1)
+            self.assertEqual(evs1[0]["decision"], "refused")
+            self.assertEqual(evs2, [])
+
+    def test_report_lists_non_skips_first_then_counts_then_last_5_skips(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, _ = self._seed_at_ws(ws, bdir)
+            log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
+            state_path = os.path.join(ws, "trader", "state", "broker.json")
+            for i in range(7):
+                autotrade._log_event(log_path, datetime.datetime(2026, 11, 26, 8, i, 0), "eurusd-orb-london", "skip", "skip-%d" % i)
+            autotrade._log_event(log_path, datetime.datetime(2026, 11, 26, 8, 20, 15), "eurusd-orb-london", "dry_run", "dry_run sell 0.01")
+            out = autotrade.format_report("2026-11-26", log_path=log_path, state_path=state_path, config_path=cpath)
+            self.assertLess(out.index("dry_run sell 0.01"), out.index("Decisions:"))
+            self.assertLess(out.index("Decisions:"), out.index("Last 5 skip reasons:"))
+            self.assertNotIn("skip-0", out)
+            self.assertNotIn("skip-1", out)
+            self.assertIn("skip-2", out)
+            self.assertIn("skip-6", out)
             self.assertGreater(trades[0]["pnl"], 0)
 
     def test_one_action_per_trigger_after_quick_stop_hit(self):
@@ -1175,6 +1239,70 @@ class AutotradeRunnerTests(unittest.TestCase):
             self.assertEqual(len(filled), 1)
             trades = journal.reconstruct_broker(ticket.load_state(state_path), cfg=cfg, p=market.load("fx"))
             self.assertEqual(len(trades), 1)
+
+    def test_replay_log_is_quiet_and_has_hourly_heartbeat(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, _ = self._seed_at_ws(ws, bdir, mode="dry_run")
+            log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
+            autotrade.replay_day(
+                os.path.join(ROOT, "tests", "fixtures", "fx"), "2026-11-26", bdir,
+                config_path=cpath,
+                state_path=os.path.join(ws, "trader", "state", "broker.json"),
+                portfolio_path=os.path.join(ws, "trader", "portfolio.json"),
+                prices_path=os.path.join(ws, "trader", "prices.json"),
+                log_path=log_path,
+                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
+                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
+                work_dir=os.path.join(ws, "trader", "autotrade"),
+            )
+            with open(log_path, encoding="utf-8") as fh:
+                lines = [ln for ln in fh if ln.strip()]
+            self.assertLessEqual(len(lines), 36)
+            self.assertTrue(any("alive, no new trigger" in ln for ln in lines))
+
+    def test_refused_logged_once_per_trigger_bar(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, cfg = self._seed_at_ws(ws, bdir, extra_at={"edge_gate": {"min_history_trades": 20, "min_psr": 0.999, "min_avg_r": 0.0}})
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:20:15Z")
+            p = market.load("fx")
+            at = autotrade.load_and_validate_config(cpath)[2]
+            now_utc = datetime.datetime(2026, 11, 26, 8, 20, 15)
+            bar_start = int(datetime.datetime(2026, 11, 26, 8, 15, 0, tzinfo=datetime.timezone.utc).timestamp())
+            log_state = {}
+            kw = dict(
+                config_path=cpath,
+                state_path=os.path.join(ws, "trader", "state", "broker.json"),
+                portfolio_path=os.path.join(ws, "trader", "portfolio.json"),
+                prices_path=os.path.join(ws, "trader", "prices.json"),
+                log_path=os.path.join(ws, "trader", "state", "autotrade.jsonl"),
+                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
+                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
+                work_dir=os.path.join(ws, "trader", "autotrade"),
+                offline_dir=os.path.join(ROOT, "tests", "fixtures", "fx"),
+                log_state=log_state,
+            )
+            evs1 = autotrade.run_cycle(cfg, p, at, bdir, now_utc, bar_start, **kw)
+            evs2 = autotrade.run_cycle(cfg, p, at, bdir, now_utc, bar_start, **kw)
+            self.assertEqual(len(evs1), 1)
+            self.assertEqual(evs1[0]["decision"], "refused")
+            self.assertEqual(evs2, [])
+
+    def test_report_lists_non_skips_first_then_counts_then_last_5_skips(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, _ = self._seed_at_ws(ws, bdir)
+            log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
+            state_path = os.path.join(ws, "trader", "state", "broker.json")
+            for i in range(7):
+                autotrade._log_event(log_path, datetime.datetime(2026, 11, 26, 8, i, 0), "eurusd-orb-london", "skip", "skip-%d" % i)
+            autotrade._log_event(log_path, datetime.datetime(2026, 11, 26, 8, 20, 15), "eurusd-orb-london", "dry_run", "dry_run sell 0.01")
+            out = autotrade.format_report("2026-11-26", log_path=log_path, state_path=state_path, config_path=cpath)
+            self.assertLess(out.index("dry_run sell 0.01"), out.index("Decisions:"))
+            self.assertLess(out.index("Decisions:"), out.index("Last 5 skip reasons:"))
+            self.assertNotIn("skip-0", out)
+            self.assertNotIn("skip-1", out)
+            self.assertIn("skip-2", out)
+            self.assertIn("skip-6", out)
 
 
 if __name__ == "__main__":

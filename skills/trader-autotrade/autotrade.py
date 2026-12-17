@@ -11,6 +11,7 @@ import datetime
 import gzip
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -116,6 +117,46 @@ def _log_event(log_path, now_utc, strategy, decision, reason, gates=None):
         row["gates"] = gates
     _append_jsonl(log_path, row)
     return row
+
+
+def _skip_key(reason):
+    return re.sub(r"\d+", "N", str(reason))
+
+
+def _log_skip(log_path, now_utc, sname, reason, log_state, gates=None):
+    if log_state is None:
+        return _log_event(log_path, now_utc, sname, "skip", reason, gates=gates)
+    last_skip = log_state.setdefault("last_skip", {})
+    last_hb = log_state.setdefault("last_hb", {})
+    key = _skip_key(reason)
+    if last_skip.get(sname) == key:
+        prev_hb = last_hb.get(sname)
+        if prev_hb is not None and (now_utc - prev_hb).total_seconds() >= 3600:
+            last_hb[sname] = now_utc
+            return _log_event(log_path, now_utc, sname, "skip", "alive, no new trigger")
+        return None
+    last_skip[sname] = key
+    last_hb[sname] = now_utc
+    return _log_event(log_path, now_utc, sname, "skip", reason, gates=gates)
+
+
+def _log_refused(log_path, now_utc, sname, day_str, trig_bar_time, side, reason, log_state, gates=None):
+    if log_state is None:
+        return _log_event(log_path, now_utc, sname, "refused", reason, gates=gates)
+    refused = log_state.setdefault("refused", set())
+    rkey = (sname, day_str, trig_bar_time, side, re.sub(r"\d+(?:\.\d+)?", "N", str(reason)))
+    if rkey in refused:
+        return None
+    refused.add(rkey)
+    log_state.setdefault("last_skip", {}).pop(sname, None)
+    log_state.setdefault("last_hb", {})[sname] = now_utc
+    return _log_event(log_path, now_utc, sname, "refused", reason, gates=gates)
+
+
+def _mark_active(log_state, sname, now_utc):
+    if log_state is not None:
+        log_state.setdefault("last_skip", {}).pop(sname, None)
+        log_state.setdefault("last_hb", {})[sname] = now_utc
 
 
 # ---------------------------------------------------------------- lock file
@@ -611,6 +652,7 @@ def run_cycle(
     offline_dir=None,
     usdidr=None,
     log_late=True,
+    log_state=None,
 ):
     """Run one evaluation cycle across enabled strategies. Returns list of logged events."""
     events = []
@@ -655,10 +697,13 @@ def run_cycle(
 
             if not _has_closed_bar(chart, expected_bar_start_ts):
                 if log_late:
-                    events.append(_log_event(
-                        log_path, now_utc, sname, "skip",
+                    ev_skip = _log_skip(
+                        log_path, now_utc, sname,
                         "data late: expected 5m bar %d not yet in feed" % expected_bar_start_ts,
-                    ))
+                        log_state,
+                    )
+                    if ev_skip:
+                        events.append(ev_skip)
                 else:
                     events.append({
                         "time_utc": _fmt_utc(now_utc), "time_wib": _fmt_wib(now_utc),
@@ -679,16 +724,21 @@ def run_cycle(
                 fresh_min=fresh_min,
             )
             if ev.get("status") != "triggered":
-                events.append(_log_event(log_path, now_utc, sname, "skip", ev.get("reason") or ev.get("status", "waiting")))
+                ev_skip = _log_skip(log_path, now_utc, sname, ev.get("reason") or ev.get("status", "waiting"), log_state)
+                if ev_skip:
+                    events.append(ev_skip)
                 continue
 
             mins_since = int(ev.get("minutes_since") or 0)
             if mins_since > fresh_min:
-                events.append(_log_event(
-                    log_path, now_utc, sname, "skip",
+                ev_skip = _log_skip(
+                    log_path, now_utc, sname,
                     "stale trigger: %d min old > fresh_minutes %d" % (mins_since, fresh_min),
+                    log_state,
                     gates={"minutes_since": mins_since, "fresh_minutes": fresh_min},
-                ))
+                )
+                if ev_skip:
+                    events.append(ev_skip)
                 continue
 
             trig = ev["trigger"]
@@ -696,14 +746,19 @@ def run_cycle(
             side = ev.get("side", "buy")
             prior_act = _has_acted_trigger(at_state, sname, today_str, setup, trig_bar_time, side)
             if prior_act:
-                events.append(_log_event(
-                    log_path, now_utc, sname, "skip",
+                ev_skip = _log_skip(
+                    log_path, now_utc, sname,
                     "already acted on trigger %s (%s, %s)" % (trig_bar_time, side, prior_act.get("decision")),
-                ))
+                    log_state,
+                )
+                if ev_skip:
+                    events.append(ev_skip)
                 continue
 
             if not ok_global:
-                events.append(_log_event(log_path, now_utc, sname, "refused", global_why, gates=global_gates))
+                ev_ref = _log_refused(log_path, now_utc, sname, today_str, trig_bar_time, side, global_why, log_state, gates=global_gates)
+                if ev_ref:
+                    events.append(ev_ref)
                 continue
 
             os.makedirs(work_dir, exist_ok=True)
@@ -732,7 +787,9 @@ def run_cycle(
             tm_doc = timemachine.time_machine(raw_text, plan, now_utc, replays=2000, seed=19, p=p)
             ok_edge, edge_why, edge_metrics = evaluate_edge_gate(tm_doc, edge_cfg)
             if not ok_edge:
-                events.append(_log_event(log_path, now_utc, sname, "refused", edge_why, gates=edge_metrics))
+                ev_ref = _log_refused(log_path, now_utc, sname, today_str, trig_bar_time, side, edge_why, log_state, gates=edge_metrics)
+                if ev_ref:
+                    events.append(ev_ref)
                 continue
 
             size_cfg = dict(cfg)
@@ -745,7 +802,9 @@ def run_cycle(
             cash = portfolio.get("cash") if isinstance(portfolio, dict) else None
             sized = size.size_trade(plan, size_cfg, cash=cash, today=today_str, usdidr=usdidr)
             if sized.get("qty", 0) <= 0:
-                events.append(_log_event(log_path, now_utc, sname, "refused", "sized qty <= 0", gates=edge_metrics))
+                ev_ref = _log_refused(log_path, now_utc, sname, today_str, trig_bar_time, side, "sized qty <= 0", log_state, gates=edge_metrics)
+                if ev_ref:
+                    events.append(ev_ref)
                 continue
 
             order = size.bracket_order(sized)
@@ -763,7 +822,9 @@ def run_cycle(
             rv = risk_res["results"][0]
             if rv.get("verdict") != "PASS":
                 why = "trader-risk BLOCK: %s" % "; ".join(rv.get("reasons") or [])
-                events.append(_log_event(log_path, now_utc, sname, "refused", why, gates=edge_metrics))
+                ev_ref = _log_refused(log_path, now_utc, sname, today_str, trig_bar_time, side, why, log_state, gates=edge_metrics)
+                if ev_ref:
+                    events.append(ev_ref)
                 continue
 
             gate_summary = dict(global_gates)
@@ -780,6 +841,7 @@ def run_cycle(
                     side, order.get("qty"), sym, stop_label,
                     edge_metrics["psr"], edge_metrics["avg_r"], edge_metrics["history_trades"],
                 )
+                _mark_active(log_state, sname, now_utc)
                 events.append(_log_event(log_path, now_utc, sname, "dry_run", reason, gates=gate_summary))
                 continue
 
@@ -805,6 +867,7 @@ def run_cycle(
                 decision, side, order.get("qty"), sym, stop_label,
                 edge_metrics["psr"], edge_metrics["avg_r"], edge_metrics["history_trades"],
             )
+            _mark_active(log_state, sname, now_utc)
             events.append(_log_event(log_path, now_utc, sname, decision, reason, gates=gate_summary))
             # One send per cycle; refresh global state
             ok_global = False
@@ -850,6 +913,7 @@ def cmd_run(a):
             return 0
 
         acted_bars = set()
+        log_state = {}
         while True:
             now_utc = _utc_now()
             now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
@@ -863,6 +927,7 @@ def cmd_run(a):
                     prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
                     blackout_path=a.blackout, work_dir=a.work_dir,
                     log_late=(offset + poll_sec > 60),
+                    log_state=log_state,
                 )
                 if not any(e.get("decision") == "skip" and str(e.get("reason", "")).startswith("data late:") for e in evs):
                     acted_bars.add(bar_start)
@@ -904,17 +969,30 @@ def format_report(day_str, log_path=DEFAULT_LOG_PATH, state_path=DEFAULT_STATE_P
     pnl_today = sum(float(tr.get("pnl") or 0.0) for tr in trades if tr.get("close_date") == day_str)
     acct_ccy = market.account_currency(p, cfg) if market.is_fx(p) else (p.get("currency") or "IDR")
 
+    non_skips = [r for r in rows if r.get("decision") != "skip"]
+    skips = [r for r in rows if r.get("decision") == "skip"]
+
+    def _fmt_row(r):
+        wib_t = str(r.get("time_wib") or "")[11:19] or "?"
+        return "    %s WIB  %-18s  %-8s  %s" % (
+            wib_t, r.get("strategy", "?"), r.get("decision", "?"), r.get("reason", ""),
+        )
+
     lines = [
         "Autotrade Report (%s, times in WIB)" % day_str,
+        "  Non-skip decisions (%d):" % len(non_skips),
+    ]
+    if non_skips:
+        lines.extend(_fmt_row(r) for r in non_skips)
+    else:
+        lines.append("    none")
+    lines.extend([
         "  Decisions: %s" % (", ".join("%s=%d" % (k, counts[k]) for k in sorted(counts)) or "none"),
         "  Trades sent: %d | Realised P&L: %s" % (sent_count, market.money(p, pnl_today, currency=acct_ccy)),
-        "  Last %d reasons:" % min(10, len(rows)),
-    ]
-    for r in rows[-10:]:
-        wib_t = str(r.get("time_wib") or "")[11:19] or "?"
-        lines.append("    %s WIB  %-18s  %-8s  %s" % (
-            wib_t, r.get("strategy", "?"), r.get("decision", "?"), r.get("reason", ""),
-        ))
+        "  Last %d skip reasons:" % min(5, len(skips)),
+    ])
+    for r in skips[-5:]:
+        lines.append(_fmt_row(r))
     return "\n".join(lines)
 
 
@@ -1138,6 +1216,7 @@ def replay_day(
     end_utc = market.local_to_utc(p, end_local)
 
     all_events = []
+    log_state = {}
     bar_close = start_utc + datetime.timedelta(minutes=5)
     orig_wait = bridge._wait_for_result
     cur_now = [start_utc]
@@ -1165,6 +1244,7 @@ def replay_day(
                 config_path=config_path, state_path=state_path, portfolio_path=portfolio_path,
                 prices_path=prices_path, log_path=log_path, at_state_path=at_state_path,
                 blackout_path=blackout_path, work_dir=work_dir, offline_dir=offline_dir,
+                log_state=log_state,
             )
             all_events.extend(evs)
             bar_close += datetime.timedelta(minutes=5)
