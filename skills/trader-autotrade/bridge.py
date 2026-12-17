@@ -203,11 +203,7 @@ def _atomic_write_text(path, text):
     os.replace(tmp, path)
 
 
-def _send_and_wait(bridge_dir, cmd_id, fields, timeout=15.0, poll=0.2):
-    lines = ["%s=%s" % (k, v) for k, v in fields]
-    cmd_path = os.path.join(bridge_dir, "inbox", "%s.txt" % cmd_id)
-    _atomic_write_text(cmd_path, "\n".join(lines) + "\n")
-
+def _wait_for_result(bridge_dir, cmd_id, timeout=15.0, poll=0.2):
     res_path = os.path.join(bridge_dir, "outbox", "%s.txt" % cmd_id)
     deadline = time.monotonic() + timeout
     while time.monotonic() <= deadline:
@@ -219,11 +215,47 @@ def _send_and_wait(bridge_dir, cmd_id, fields, timeout=15.0, poll=0.2):
     return None
 
 
+def _send_and_wait(bridge_dir, cmd_id, fields, timeout=15.0, poll=0.2):
+    lines = ["%s=%s" % (k, v) for k, v in fields]
+    cmd_path = os.path.join(bridge_dir, "inbox", "%s.txt" % cmd_id)
+    _atomic_write_text(cmd_path, "\n".join(lines) + "\n")
+    return _wait_for_result(bridge_dir, cmd_id, timeout=timeout, poll=poll)
+
+
+def _lookup_deal_in_file(bridge_dir, deal_ticket, timeout=3.0, poll=0.2):
+    if not deal_ticket or str(deal_ticket) == "0":
+        return None
+    target = str(deal_ticket)
+    deals_path = os.path.join(bridge_dir, "deals.txt")
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        if os.path.isfile(deals_path):
+            with open(deals_path, encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    cols = [c.strip() for c in line.split(",")]
+                    if len(cols) >= 10 and cols[0] == target:
+                        vol = ticket._f(cols[5])
+                        px = ticket._f(cols[6])
+                        comm = ticket._f(cols[8]) or 0.0
+                        swap = ticket._f(cols[9]) or 0.0
+                        if px is not None and px > 0 and vol is not None and vol > 0:
+                            return {"price": px, "volume": vol, "cost": max(0.0, -(comm + swap))}
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            return None
+        time.sleep(min(poll, rem))
+
+
 # ---------------------------------------------------------------- broker.json helpers
 
 def _recorded_deal_tickets(state):
     out = set()
     for rec in state.get("orders", []):
+        if rec.get("status") != "filled":
+            continue
         dt = rec.get("mt5_deal_ticket")
         if dt is not None and str(dt) not in ("", "0"):
             out.add(str(dt))
@@ -233,7 +265,7 @@ def _recorded_deal_tickets(state):
 def _has_prior_send(state, fp, today):
     for rec in state.get("orders", []):
         if rec.get("fingerprint") == fp and ticket.rec_day(rec) == today:
-            if rec.get("status") in ("sent", "placed", "filled", "unknown"):
+            if rec.get("status") in ("sent", "placed", "filled", "unknown", "filled_price_pending"):
                 return rec
     return None
 
@@ -416,68 +448,119 @@ def cmd_send(a):
     if bsym not in quotes:
         raise BridgeError("broker symbol %s is not in status.txt quotes" % bsym)
 
+    side = str(order.get("side", "")).lower()
     cmd_id = "%s-%s-%04d" % (now_utc.strftime("%Y%m%d%H%M%S"), fp[:8], random.randint(0, 9999))
     fields = [
         ("id", cmd_id),
         ("created_utc", _fmt_utc(now_utc)),
         ("action", "open"),
         ("symbol", bsym),
-        ("side", str(order.get("side", "")).lower()),
+        ("side", side),
         ("volume", "%.2f" % vol),
         ("sl", market.price(p, sl, symbol=sym)),
         ("tp", market.price(p, tp, symbol=sym)),
         ("deviation_points", str(a.deviation)),
         ("comment", "TSID-%s" % fp[:8]),
     ]
-    res = _send_and_wait(bdir, cmd_id, fields, timeout=a.timeout, poll=a.poll)
+    cmd_path = os.path.join(bdir, "inbox", "%s.txt" % cmd_id)
+    _atomic_write_text(cmd_path, "\n".join("%s=%s" % (k, v) for k, v in fields) + "\n")
 
-    if res is None:
-        state = ticket.load_state(a.state)
-        state.setdefault("orders", []).append({
-            "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
-            "fingerprint": fp, "symbol": sym, "side": str(order.get("side", "")).lower(),
-            "qty": ticket._str_num(vol), "status": "unknown", "command_id": cmd_id,
-            "created_utc": _fmt_utc(now_utc), "broker": "mt5-demo",
-        })
-        ticket.write_json(a.state, state)
-        print("TIMEOUT waiting for MT5 result (id=%s). Recorded status 'unknown'; do NOT resend." % cmd_id)
-        print("Run `bridge.py sync` and `bridge.py positions` to check whether the order filled.")
-        return 1
+    recorded = False
+    try:
+        res = _wait_for_result(bdir, cmd_id, timeout=a.timeout, poll=a.poll)
+        if res is None:
+            state = ticket.load_state(a.state)
+            state.setdefault("orders", []).append({
+                "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
+                "fingerprint": fp, "symbol": sym, "side": side,
+                "qty": ticket._str_num(vol), "status": "unknown", "command_id": cmd_id,
+                "created_utc": _fmt_utc(now_utc), "broker": "mt5-demo",
+            })
+            ticket.write_json(a.state, state)
+            recorded = True
+            print("TIMEOUT waiting for MT5 result (id=%s). Recorded status 'unknown'; do NOT resend." % cmd_id)
+            print("Run `bridge.py sync` and `bridge.py positions` to check whether the order filled.")
+            return 1
 
-    st = res.get("status", "").lower()
-    if st == "placed":
-        state = ticket.load_state(a.state)
-        entry = {
-            "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
-            "fingerprint": fp, "symbol": sym, "side": str(order.get("side", "")).lower(),
-            "qty": ticket._str_num(vol), "status": "placed", "command_id": cmd_id,
-            "created_utc": _fmt_utc(now_utc), "broker": "mt5-demo",
-        }
-        if res.get("ticket") and str(res.get("ticket")) != "0":
-            entry["mt5_ticket"] = str(res.get("ticket"))
-        state.setdefault("orders", []).append(entry)
-        ticket.write_json(a.state, state)
-        print("MT5 placed (retcode=%s, ticket=%s, id=%s): order accepted, not yet filled; do NOT resend."
-              % (res.get("retcode", "0"), res.get("ticket", "0"), cmd_id))
-        print("Run `bridge.py sync` and `bridge.py positions` to check whether the order filled.")
-        return 1
-    if st != "filled":
-        print("MT5 %s (retcode=%s): %s" % (st, res.get("retcode", "0"), res.get("message", "")))
-        return 1
+        st = res.get("status", "").lower()
+        if st == "placed":
+            state = ticket.load_state(a.state)
+            entry = {
+                "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
+                "fingerprint": fp, "symbol": sym, "side": side,
+                "qty": ticket._str_num(vol), "status": "placed", "command_id": cmd_id,
+                "created_utc": _fmt_utc(now_utc), "broker": "mt5-demo",
+            }
+            if res.get("ticket") and str(res.get("ticket")) != "0":
+                entry["mt5_ticket"] = str(res.get("ticket"))
+            state.setdefault("orders", []).append(entry)
+            ticket.write_json(a.state, state)
+            recorded = True
+            print("MT5 placed (retcode=%s, ticket=%s, id=%s): order accepted, not yet filled; do NOT resend."
+                  % (res.get("retcode", "0"), res.get("ticket", "0"), cmd_id))
+            print("Run `bridge.py sync` and `bridge.py positions` to check whether the order filled.")
+            return 1
+        if st != "filled":
+            recorded = True
+            print("MT5 %s (retcode=%s): %s" % (st, res.get("retcode", "0"), res.get("message", "")))
+            return 1
 
-    fill_px = float(res["price"])
-    fill_vol = float(res.get("volume") or vol)
-    pf = _record_fill_both(
-        a.state, a.portfolio, cfg, p, now_utc, today, sym, str(order.get("side", "")).lower(),
-        fill_vol, fill_px, fp=fp, cmd_id=cmd_id,
-        mt5_ticket=res.get("ticket"), deal_ticket=res.get("deal_ticket"),
-    )
-    print("FILLED %s %.2f %s at %s (ticket=%s, deal=%s). Cash now %s." % (
-        str(order.get("side", "")).upper(), fill_vol, sym, market.price(p, fill_px, symbol=sym),
-        res.get("ticket", "0"), res.get("deal_ticket", "0"),
-        market.money(p, pf["cash"], currency=market.account_currency(p, cfg)),
-    ))
-    return 0
+        fill_px = ticket._f(res.get("price"))
+        fill_vol = ticket._f(res.get("volume")) or vol
+        deal_id = str(res.get("deal_ticket") or "0")
+        fee = None
+        if fill_px is None or fill_px <= 0 or fill_vol is None or fill_vol <= 0:
+            deal = _lookup_deal_in_file(bdir, deal_id, timeout=min(3.0, a.timeout), poll=a.poll)
+            if deal is not None:
+                fill_px = deal["price"]
+                fill_vol = deal["volume"]
+                fee = deal["cost"] if deal["cost"] > 0 else None
+            else:
+                state = ticket.load_state(a.state)
+                entry = {
+                    "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
+                    "fingerprint": fp, "symbol": sym, "side": side,
+                    "qty": ticket._str_num(vol), "status": "filled_price_pending",
+                    "command_id": cmd_id, "created_utc": _fmt_utc(now_utc), "broker": "mt5-demo",
+                }
+                if res.get("ticket") and str(res.get("ticket")) != "0":
+                    entry["mt5_ticket"] = str(res.get("ticket"))
+                if deal_id != "0":
+                    entry["mt5_deal_ticket"] = deal_id
+                state.setdefault("orders", []).append(entry)
+                ticket.write_json(a.state, state)
+                recorded = True
+                print("MT5 filled (ticket=%s, deal=%s, id=%s) but fill price is pending; do NOT resend."
+                      % (res.get("ticket", "0"), deal_id, cmd_id))
+                print("Run `bridge.py sync` to complete the fill from deals.txt.")
+                return 1
+
+        pf = _record_fill_both(
+            a.state, a.portfolio, cfg, p, now_utc, today, sym, side,
+            fill_vol, fill_px, fee=fee, fp=fp, cmd_id=cmd_id,
+            mt5_ticket=res.get("ticket"), deal_ticket=deal_id,
+        )
+        recorded = True
+        print("FILLED %s %.2f %s at %s (ticket=%s, deal=%s). Cash now %s." % (
+            side.upper(), fill_vol, sym, market.price(p, fill_px, symbol=sym),
+            res.get("ticket", "0"), deal_id,
+            market.money(p, pf["cash"], currency=market.account_currency(p, cfg)),
+        ))
+        return 0
+    except Exception:
+        if not recorded:
+            try:
+                state = ticket.load_state(a.state)
+                state.setdefault("orders", []).append({
+                    "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
+                    "fingerprint": fp, "symbol": sym, "side": side,
+                    "qty": ticket._str_num(vol), "status": "unknown", "command_id": cmd_id,
+                    "created_utc": _fmt_utc(now_utc), "broker": "mt5-demo",
+                })
+                ticket.write_json(a.state, state)
+            except Exception:
+                pass
+        raise
 
 
 def cmd_close(a):
@@ -556,12 +639,16 @@ def cmd_sync(a):
             dt_id = str(res.get("deal_ticket") or "0")
             if dt_id != "0" and dt_id in seen_deals:
                 continue
+            px = ticket._f(res.get("price"))
+            vol = ticket._f(res.get("volume") or rec.get("qty"))
+            if px is None or px <= 0 or vol is None or vol <= 0:
+                continue
             sym = _require_fx_symbol(p, rec.get("symbol"))
             t_utc = _parse_utc(res.get("time_utc")) or now_utc
             day = market.to_local(p, t_utc).date().isoformat()
             _record_fill_both(
                 a.state, a.portfolio, cfg, p, t_utc, day, sym, rec["side"],
-                float(res.get("volume") or rec["qty"]), float(res["price"]),
+                vol, px,
                 fp=rec.get("fingerprint"), cmd_id=cid,
                 mt5_ticket=res.get("ticket"), deal_ticket=dt_id,
             )
@@ -574,11 +661,15 @@ def cmd_sync(a):
         r.get("command_id") for r in state.get("orders", [])
         if r.get("status") == "filled" and r.get("command_id")
     )
+    pending_by_deal = {}
     placed_by_ticket = {}
     for rec in state.get("orders", []):
-        if rec.get("status") == "placed" and rec.get("mt5_ticket"):
-            if rec.get("command_id") not in filled_cids:
-                placed_by_ticket[str(rec["mt5_ticket"])] = rec
+        if rec.get("command_id") in filled_cids:
+            continue
+        if rec.get("status") == "filled_price_pending" and rec.get("mt5_deal_ticket"):
+            pending_by_deal[str(rec["mt5_deal_ticket"])] = rec
+        if rec.get("status") in ("placed", "filled_price_pending") and rec.get("mt5_ticket"):
+            placed_by_ticket[str(rec["mt5_ticket"])] = rec
 
     deals_path = os.path.join(bdir, "deals.txt")
     if os.path.isfile(deals_path):
@@ -593,20 +684,27 @@ def cmd_sync(a):
                 dt_id, pos_id, t_str, bsym, side, vol_s, px_s, _prof, comm_s, swap_s = cols[:10]
                 if not dt_id or dt_id in seen_deals:
                     continue
+                vol_f = ticket._f(vol_s)
+                px_f = ticket._f(px_s)
+                if vol_f is None or vol_f <= 0 or px_f is None or px_f <= 0:
+                    continue
                 sym = to_pack_symbol(cfg, p, bsym)
                 if sym not in market.pair_symbols(p):
                     continue
                 t_utc = _parse_utc(t_str) or now_utc
                 day = market.to_local(p, t_utc).date().isoformat()
                 cost = max(0.0, -(float(comm_s) + float(swap_s)))
-                matched = placed_by_ticket.get(pos_id) if pos_id not in ("", "0") else None
+                matched = pending_by_deal.get(dt_id)
+                if matched is None and pos_id not in ("", "0"):
+                    matched = placed_by_ticket.get(pos_id)
                 if matched and (matched.get("symbol") != sym or matched.get("side") != side.lower()):
                     matched = None
                 if matched:
-                    placed_by_ticket.pop(pos_id, None)
+                    pending_by_deal.pop(str(matched.get("mt5_deal_ticket") or ""), None)
+                    placed_by_ticket.pop(str(matched.get("mt5_ticket") or ""), None)
                 _record_fill_both(
                     a.state, a.portfolio, cfg, p, t_utc, day, sym, side.lower(),
-                    float(vol_s), float(px_s), fee=cost if cost > 0 else None,
+                    vol_f, px_f, fee=cost if cost > 0 else None,
                     fp=matched.get("fingerprint") if matched else None,
                     cmd_id=matched.get("command_id") if matched else None,
                     mt5_ticket=pos_id if pos_id not in ("", "0") else None,

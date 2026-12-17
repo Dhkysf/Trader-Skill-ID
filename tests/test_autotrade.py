@@ -505,6 +505,112 @@ class AutotradeTests(unittest.TestCase):
                 self.assertTrue(name.endswith(".txt") or name.endswith(".tmp") or name == "STOP",
                                 "unexpected bridge file: %s" % p)
 
+    def test_zero_fill_price_uses_deals_txt_or_records_pending(self):
+        # Case 1: .res has price=0, matching deals.txt row exists -> records deals price and exits 0
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            _seed_workspace(ws, bdir)
+            ea = FakeEA(bdir)
+            ea.write_status()
+            with open(os.path.join(bdir, "deals.txt"), "w", encoding="ascii", newline="\r\n") as fh:
+                fh.write("556,101,2026-11-26T08:20:01Z,EURUSD,sell,0.01,1.09743,0.00,-0.07,0.00\n")
+
+            def responder():
+                for _ in range(40):
+                    if ea.answer_next_cmd(price="0", deal_id=556, message="price pending"):
+                        return
+                    time.sleep(0.02)
+
+            t = threading.Thread(target=responder, daemon=True)
+            t.start()
+            rc, out, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
+            t.join(timeout=2.0)
+            self.assertEqual(rc, 0, err)
+            self.assertIn("1.09743", out)
+            state = ticket.load_state(os.path.join(ws, "trader", "state", "broker.json"))
+            fills = [r for r in state["orders"] if r.get("status") == "filled"]
+            self.assertEqual(len(fills), 1)
+            self.assertAlmostEqual(fills[0]["price"], 1.09743, places=5)
+            self.assertEqual(fills[0]["mt5_deal_ticket"], "556")
+
+        # Case 2: .res has price=0, no deals.txt row -> filled_price_pending, second send refused, sync completes once
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            fp = _seed_workspace(ws, bdir)
+            ea = FakeEA(bdir)
+            ea.write_status()
+
+            def responder2():
+                for _ in range(40):
+                    if ea.answer_next_cmd(price="0", ticket_id=401, deal_id=557, message="price pending"):
+                        return
+                    time.sleep(0.02)
+
+            t = threading.Thread(target=responder2, daemon=True)
+            t.start()
+            rc, out, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "0.1", "--poll", "0.02"])
+            t.join(timeout=2.0)
+            self.assertEqual(rc, 1, err)
+            self.assertIn("sync", out)
+
+            state = ticket.load_state(os.path.join(ws, "trader", "state", "broker.json"))
+            pend = [r for r in state["orders"] if r.get("status") == "filled_price_pending"]
+            self.assertEqual(len(pend), 1)
+            self.assertEqual(pend[0]["mt5_deal_ticket"], "557")
+            cid = pend[0]["command_id"]
+
+            rc2, _, err2 = _run_bridge(ws, ["--now", "2026-11-26T08:20:03Z", "send", "--index", "1", "--timeout", "0.05"])
+            self.assertNotEqual(rc2, 0)
+            self.assertIn("one send per approval", err2)
+            self.assertEqual(os.listdir(os.path.join(bdir, "inbox")), [])
+
+            with open(os.path.join(bdir, "deals.txt"), "w", encoding="ascii", newline="\r\n") as fh:
+                fh.write("557,401,2026-11-26T08:20:02Z,EURUSD,sell,0.01,1.09744,0.00,-0.07,0.00\n")
+            rc3, out3, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:10Z", "sync"])
+            self.assertEqual(rc3, 0)
+            self.assertIn("1 new fill", out3)
+
+            state2 = ticket.load_state(os.path.join(ws, "trader", "state", "broker.json"))
+            fills = [r for r in state2["orders"] if r.get("status") == "filled"]
+            self.assertEqual(len(fills), 1)
+            self.assertAlmostEqual(fills[0]["price"], 1.09744, places=5)
+            self.assertEqual(fills[0]["fingerprint"], fp)
+            self.assertEqual(fills[0]["command_id"], cid)
+
+            rc4, out4, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:12Z", "sync"])
+            self.assertEqual(rc4, 0)
+            self.assertIn("0 new fill", out4)
+
+    def test_post_write_exception_leaves_unknown_record(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            _seed_workspace(ws, bdir)
+            ea = FakeEA(bdir)
+            ea.write_status()
+
+            def responder():
+                for _ in range(40):
+                    if ea.answer_next_cmd(price="1.09742", deal_id=558):
+                        return
+                    time.sleep(0.02)
+
+            orig = bridge._record_fill_both
+
+            def boom(*args, **kwargs):
+                raise RuntimeError("disk hiccup")
+
+            bridge._record_fill_both = boom
+            t = threading.Thread(target=responder, daemon=True)
+            t.start()
+            try:
+                with self.assertRaises(RuntimeError):
+                    _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
+            finally:
+                bridge._record_fill_both = orig
+                t.join(timeout=2.0)
+
+            state = ticket.load_state(os.path.join(ws, "trader", "state", "broker.json"))
+            unk = [r for r in state["orders"] if r.get("status") == "unknown"]
+            self.assertEqual(len(unk), 1)
+            self.assertTrue(unk[0].get("command_id"))
+
 
 if __name__ == "__main__":
     unittest.main()

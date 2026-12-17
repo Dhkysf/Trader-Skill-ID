@@ -40,7 +40,7 @@ Fields:
 - `retcode`: MT5 trade server retcode (`0` on local validation reject/expire)
 - `ticket`: MT5 order/position ticket (`0` if not placed)
 - `deal_ticket`: MT5 deal ticket (`0` if not filled)
-- `price`: actual fill price (`0` if not filled)
+- `price`: actual fill price (`0` if not filled, or `0` with `message=price pending` if history lookup is not ready yet)
 - `volume`: actual filled volume (`0` if not filled)
 - `sl`: stop-loss price
 - `tp`: take-profit price
@@ -50,7 +50,7 @@ Fields:
 ### Command Expiry, Deduplication, and Ghost Orders
 - **EA expiry**: if `TimeGMT() - created_utc > 10` seconds, the EA does not execute the command and writes `status=expired` to `outbox/<id>.txt`.
 - **EA deduplication**: the EA records every processed `id` in `processed_ids.txt` (one ID per line) and never executes the same `id` twice.
-- **Python timeout**: `bridge.py send` waits up to 15 seconds for `outbox/<id>.txt`. If no result arrives in time, Python records `status="unknown"` for that order in `trader/state/broker.json`, never resends, and instructs the user to run `bridge.py sync` and `bridge.py positions`. A late result (or deal in `deals.txt`) is picked up idempotently by `bridge.py sync`.
+- **Zero fill price**: if `status=filled` arrives with `price=0` (or `volume=0`), `bridge.py send` polls `deals.txt` by `deal_ticket` for up to 3 seconds; if still missing, it records `status="filled_price_pending"` (blocking resend) and tells the user to run `bridge.py sync`, which completes the fill idempotently by deal ticket. Any exception after `inbox/<id>.txt` is written still records `status="unknown"` for that `command_id`.
 - **Resolving `unknown` / `placed` as `not_sent`**: `bridge.py resolve --index N --not-sent` marks an `unknown` or `placed` order as `not_sent` (with `--reason`), only if `status.txt` shows no open position for that symbol and `deals.txt` has no deal for that symbol at or after the command's `created_utc`. Once resolved, the user can approve and send a fresh ticket.
 
 ### `status.txt` (EA -> Python, rewritten every 2 s)

@@ -646,13 +646,37 @@ void ProcessCommandFile(string filename)
 
    if(ok && (ret == TRADE_RETCODE_DONE || ret == TRADE_RETCODE_DONE_PARTIAL))
      {
-      if(deal > 0 && fpx <= 0.0 && HistoryDealSelect(deal))
+      if(deal > 0 && (fpx <= 0.0 || fvol <= 0.0))
         {
-         fpx = HistoryDealGetDouble(deal, DEAL_PRICE);
-         double dvol = HistoryDealGetDouble(deal, DEAL_VOLUME);
-         if(dvol > 0.0) fvol = dvol;
+         bool found = HistoryDealSelect(deal);
+         if(!found)
+           {
+            long offset = ServerOffsetSec();
+            datetime from_srv = (datetime)((long)UtcDayStart(TimeGMT()) + offset);
+            datetime to_srv   = TimeTradeServer() + 60;
+            if(HistorySelect(from_srv, to_srv))
+              {
+               int total = HistoryDealsTotal();
+               for(int i = total - 1; i >= 0; i--)
+                 {
+                  if(HistoryDealGetTicket(i) == deal)
+                    {
+                     found = true;
+                     break;
+                    }
+                 }
+              }
+           }
+         if(found)
+           {
+            double dpx  = HistoryDealGetDouble(deal, DEAL_PRICE);
+            double dvol = HistoryDealGetDouble(deal, DEAL_VOLUME);
+            if(dpx > 0.0)  fpx = dpx;
+            if(dvol > 0.0) fvol = dvol;
+           }
         }
-      WriteResult(id, action, sym, "filled", ret, ord, deal, fpx, fvol, sl, tp, digits, "ok");
+      string fill_msg = (fpx > 0.0) ? "ok" : "price pending";
+      WriteResult(id, action, sym, "filled", ret, ord, deal, (fpx > 0.0 ? fpx : 0.0), fvol, sl, tp, digits, fill_msg);
      }
    else if(ret == TRADE_RETCODE_PLACED)
       WriteResult(id, action, sym, "placed", ret, ord, deal, fpx, fvol, sl, tp, digits, msg);
