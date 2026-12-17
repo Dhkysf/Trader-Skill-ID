@@ -611,6 +611,105 @@ class AutotradeTests(unittest.TestCase):
             self.assertEqual(len(unk), 1)
             self.assertTrue(unk[0].get("command_id"))
 
+    def test_entry_drift_live_risk_and_approval_age_guards(self):
+        def seed_buy(ws, bdir, max_loss=1.06, max_drift=None):
+            _seed_workspace(ws, bdir, qty="0.01")
+            if max_drift is not None:
+                cfg_p = os.path.join(ws, "trader", "config.json")
+                cfg = ticket.read_json(cfg_p, "config")
+                cfg["autotrade"]["max_entry_drift_pips"] = max_drift
+                ticket.write_json(cfg_p, cfg)
+            order = {
+                "symbol": "EURUSD", "side": "buy", "qty": "0.01", "type": "market",
+                "time_in_force": "day", "market": "fx", "order_class": "bracket",
+                "stop_loss_stop_price": "1.06716", "take_profit_limit_price": "1.07016",
+                "plan": {"entry": 1.06816, "stop": 1.06716, "target": 1.07016},
+            }
+            ticket.write_json(os.path.join(ws, "trader", "orders.json"), {"orders": [order]})
+            fp = ticket.fingerprint(order)
+            now_local = "2026-11-26T03:20:00-05:00"
+            today = "2026-11-26"
+            ticket.write_json(os.path.join(ws, "trader", "state", "risk.json"), {
+                "at": now_local, "date": today,
+                "results": [{"fingerprint": fp, "verdict": "PASS", "reasons": []}],
+            })
+            ticket.write_json(os.path.join(ws, "trader", "state", "broker.json"), {"orders": [{
+                "at": now_local, "date": today, "index": 1, "fingerprint": fp,
+                "symbol": "EURUSD", "side": "buy", "qty": "0.01", "kind": "entry",
+                "max_loss": max_loss, "stop": 1.06716, "status": "approved", "reply": "yes",
+            }]})
+
+        # 1. Ask 2.9 pips above buy entry -> refused before writing command
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            seed_buy(ws, bdir)
+            ea = FakeEA(bdir)
+            ea.write_status(quotes=(("EURUSD", "1.06835", "1.06845", 10),))
+            rc, _, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "0.2"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("2.9", err)
+            self.assertIn("2.0", err)
+            self.assertIn("make a new ticket", err)
+            self.assertEqual(os.listdir(os.path.join(bdir, "inbox")), [])
+
+        # 2. Ask 1.0 pip above buy entry -> passes
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            seed_buy(ws, bdir)
+            ea = FakeEA(bdir)
+            ea.write_status(quotes=(("EURUSD", "1.06816", "1.06826", 10),))
+
+            def resp_ok():
+                for _ in range(40):
+                    if ea.answer_next_cmd(price="1.06826", deal_id=601):
+                        return
+                    time.sleep(0.02)
+
+            t = threading.Thread(target=resp_ok, daemon=True)
+            t.start()
+            rc, _, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
+            t.join(timeout=2.0)
+            self.assertEqual(rc, 0, err)
+
+        # 3. Ask below buy entry (favourable) -> passes
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            seed_buy(ws, bdir)
+            ea = FakeEA(bdir)
+            ea.write_status(quotes=(("EURUSD", "1.06790", "1.06800", 10),))
+
+            def resp_fav():
+                for _ in range(40):
+                    if ea.answer_next_cmd(price="1.06800", deal_id=602):
+                        return
+                    time.sleep(0.02)
+
+            t = threading.Thread(target=resp_fav, daemon=True)
+            t.start()
+            rc, _, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
+            t.join(timeout=2.0)
+            self.assertEqual(rc, 0, err)
+
+        # 4. Drift within max_entry_drift_pips (5.0), but live risk > 110% of approved max_loss -> refused
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            seed_buy(ws, bdir, max_loss=1.00, max_drift=5.0)
+            ea = FakeEA(bdir)
+            ea.write_status(quotes=(("EURUSD", "1.06821", "1.06831", 10),))
+            rc, _, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "0.2"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("$1.15", err)
+            self.assertIn("$1.00", err)
+            self.assertIn("make a new ticket", err)
+            self.assertEqual(os.listdir(os.path.join(bdir, "inbox")), [])
+
+        # 5. Approval older than 120 s -> refused
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            seed_buy(ws, bdir)
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:22:01Z", quotes=(("EURUSD", "1.06806", "1.06816", 10),))
+            rc, _, err = _run_bridge(ws, ["--now", "2026-11-26T08:22:01Z", "send", "--index", "1", "--timeout", "0.2"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("121s", err)
+            self.assertIn("make a new ticket", err)
+            self.assertEqual(os.listdir(os.path.join(bdir, "inbox")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

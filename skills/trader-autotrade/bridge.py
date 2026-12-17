@@ -430,6 +430,16 @@ def cmd_send(a):
     if not rec or rec.get("status") != "approved":
         raise BridgeError("order %d has no explicit 'yes' approval in %s" % (a.index, a.state))
 
+    max_age = ticket._f(at.get("max_approval_age_sec"))
+    if max_age is None:
+        max_age = 120.0
+    if not rec.get("at"):
+        raise BridgeError("approval has no timestamp; make a new ticket")
+    approved_utc = ticket.parse_now(rec["at"], p=p)
+    approval_age = (now_utc - approved_utc).total_seconds()
+    if approval_age > max_age + 1e-9:
+        raise BridgeError("approval is %.0fs old (max %ds); make a new ticket" % (approval_age, int(max_age)))
+
     scalars, _, quotes, _ = read_status(bdir, now_utc)
     if scalars.get("stopped") == "1":
         raise BridgeError("STOP file is active in %s; run bridge.py resume first" % bdir)
@@ -449,6 +459,42 @@ def cmd_send(a):
         raise BridgeError("broker symbol %s is not in status.txt quotes" % bsym)
 
     side = str(order.get("side", "")).lower()
+    q = quotes[bsym]
+    live_px = q["ask"] if side == "buy" else q["bid"]
+    pip = float(market.pip_size(p, sym))
+    max_drift = ticket._f(at.get("max_entry_drift_pips"))
+    if max_drift is None:
+        max_drift = 2.0
+    plan_entry = (ticket._f(order.get("limit_price"))
+                  if str(order.get("type", "market")) == "limit"
+                  else ticket._f((order.get("plan") or {}).get("entry")))
+    if plan_entry is not None and plan_entry > 0:
+        adverse_pips = ((live_px - plan_entry) / pip) if side == "buy" else ((plan_entry - live_px) / pip)
+        if adverse_pips > max_drift + 1e-9:
+            raise BridgeError("entry drift %.1f pips exceeds max %.1f pips (live %s vs plan %s); make a new ticket"
+                              % (adverse_pips, max_drift, market.price(p, live_px, symbol=sym),
+                                 market.price(p, plan_entry, symbol=sym)))
+
+    approved_max_loss = ticket._f(rec.get("max_loss"))
+    if approved_max_loss is None:
+        approved_max_loss = ticket.max_loss(order, p=p, cfg=cfg, rv=rv)[0]
+    stop_pips = ((live_px - sl) / pip) if side == "buy" else ((sl - live_px) / pip)
+    if approved_max_loss is not None and approved_max_loss > 0 and stop_pips > 0:
+        acct_ccy = market.account_currency(p, cfg)
+        usdidr = None
+        if os.path.exists("trader/prices.json"):
+            pdoc = ticket.read_json("trader/prices.json", "prices", required=False) or {}
+            usdidr = ticket._f((pdoc.get("prices") or {}).get("USDIDR"))
+        try:
+            pip_val = float(market.pip_value(p, sym, live_px, acct_ccy, usdidr))
+        except ValueError as e:
+            raise BridgeError(str(e))
+        live_risk = stop_pips * pip_val * vol
+        if live_risk > approved_max_loss * 1.10 + 1e-9:
+            raise BridgeError("live risk %s exceeds approved max_loss %s by more than 10 %% (%.1f pips to stop); make a new ticket"
+                              % (market.money(p, live_risk, currency=acct_ccy),
+                                 market.money(p, approved_max_loss, currency=acct_ccy), stop_pips))
+
     cmd_id = "%s-%s-%04d" % (now_utc.strftime("%Y%m%d%H%M%S"), fp[:8], random.randint(0, 9999))
     fields = [
         ("id", cmd_id),

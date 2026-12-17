@@ -29,6 +29,8 @@
     "symbol_map": {},
     "max_volume": 0.1,
     "max_positions": 1,
-    "daily_loss_limit": 1500000
+    "daily_loss_limit": 1500000,
+    "max_entry_drift_pips": 2.0,
+    "max_approval_age_sec": 120
   }
 }
