@@ -54,7 +54,7 @@ class FakeEA:
                         price="1.09742", volume="0.01", sl="1.09995", tp="1.09245",
                         time_utc="2026-11-26T08:20:01Z", message="ok"):
         inbox = os.path.join(self.bdir, "inbox")
-        cmds = sorted(f for f in os.listdir(inbox) if f.endswith(".cmd"))
+        cmds = sorted(f for f in os.listdir(inbox) if f.endswith(".txt"))
         if not cmds:
             return None
         path = os.path.join(inbox, cmds[0])
@@ -73,7 +73,7 @@ class FakeEA:
             "price=%s" % price, "volume=%s" % volume, "sl=%s" % sl, "tp=%s" % tp,
             "time_utc=%s" % time_utc, "message=%s" % message,
         ]
-        with open(os.path.join(self.bdir, "outbox", "%s.res" % cid), "w", encoding="ascii", newline="\n") as fh:
+        with open(os.path.join(self.bdir, "outbox", "%s.txt" % cid), "w", encoding="ascii", newline="\n") as fh:
             fh.write("\n".join(res_lines) + "\n")
         return kv
 
@@ -208,7 +208,7 @@ class AutotradeTests(unittest.TestCase):
             rc, out, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "0.05", "--poll", "0.02"])
             self.assertNotEqual(rc, 0)
             self.assertIn("sync", out)
-            # One send per approval: second send must be refused before writing .cmd
+            # One send per approval: second send must be refused before writing .txt
             rc2, _, err2 = _run_bridge(ws, ["--now", "2026-11-26T08:20:03Z", "send", "--index", "1", "--timeout", "0.05"])
             self.assertNotEqual(rc2, 0)
             self.assertIn("one send per approval", err2)
@@ -316,7 +316,7 @@ class AutotradeTests(unittest.TestCase):
                 _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "close", "--all", "--timeout", "0.02", "--poll", "0.01"])
             finally:
                 os.replace = orig_replace
-            self.assertTrue(any(s.endswith(".tmp") and d.endswith(".cmd") for s, d in replaced))
+            self.assertTrue(any(s.endswith(".tmp") and d.endswith(".txt") for s, d in replaced))
 
     def test_status_shows_server_offset_sec(self):
         with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
@@ -411,7 +411,7 @@ class AutotradeTests(unittest.TestCase):
             self.assertNotIn(b"\n", stop_raw.replace(b"\r\n", b""))
 
             _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "close", "--all", "--timeout", "0.02", "--poll", "0.01"])
-            cmds = [f for f in os.listdir(os.path.join(bdir, "inbox")) if f.endswith(".cmd")]
+            cmds = [f for f in os.listdir(os.path.join(bdir, "inbox")) if f.endswith(".txt")]
             self.assertEqual(len(cmds), 1)
             with open(os.path.join(bdir, "inbox", cmds[0]), "rb") as fh:
                 cmd_raw = fh.read()
@@ -463,6 +463,47 @@ class AutotradeTests(unittest.TestCase):
             # Second resolve refused because latest is already not_sent
             rc_again, _, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:06Z", "resolve", "--index", "1", "--not-sent"])
             self.assertNotEqual(rc_again, 0)
+
+    def test_only_allowed_extensions_and_old_cmd_warning(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            _seed_workspace(ws, bdir)
+            ea = FakeEA(bdir)
+            ea.write_status()
+
+            # Leftover pre-0.2.x .cmd file triggers warning in status
+            with open(os.path.join(bdir, "inbox", "old-order.cmd"), "w", encoding="ascii") as fh:
+                fh.write("id=old-order\r\n")
+            rc_st, out_st, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "status"])
+            self.assertEqual(rc_st, 0)
+            self.assertIn("old .cmd files from before 0.2.x: the EA cannot read them; delete them by hand", out_st)
+            self.assertIn("old-order.cmd", out_st)
+
+            created_paths = []
+            orig_replace = os.replace
+
+            def spy_replace(src, dst):
+                created_paths.extend([src, dst])
+                return orig_replace(src, dst)
+
+            os.replace = spy_replace
+            try:
+                # 1. send -> timeout (unknown) -> sync -> stop -> resume -> resolve --not-sent
+                _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "0.04", "--poll", "0.01"])
+                _run_bridge(ws, ["--now", "2026-11-26T08:20:03Z", "sync"])
+                _run_bridge(ws, ["stop"])
+                _run_bridge(ws, ["resume"])
+                rc_res, _, err_res = _run_bridge(ws, ["--now", "2026-11-26T08:20:05Z", "resolve", "--index", "1", "--not-sent"])
+                self.assertEqual(rc_res, 0, err_res)
+            finally:
+                os.replace = orig_replace
+
+            bdir_abs = os.path.abspath(bdir)
+            bdir_paths = [p for p in created_paths if os.path.abspath(p).startswith(bdir_abs)]
+            self.assertTrue(bdir_paths)
+            for p in bdir_paths:
+                name = os.path.basename(p)
+                self.assertTrue(name.endswith(".txt") or name.endswith(".tmp") or name == "STOP",
+                                "unexpected bridge file: %s" % p)
 
 
 if __name__ == "__main__":

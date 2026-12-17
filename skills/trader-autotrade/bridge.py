@@ -196,7 +196,7 @@ def _atomic_write_text(path, text):
     if d:
         os.makedirs(d, exist_ok=True)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    tmp = path[:-4] + ".tmp" if path.endswith(".cmd") else (path + ".tmp")
+    tmp = path[:-4] + ".tmp" if path.endswith(".txt") else (path + ".tmp")
     with open(tmp, "w", encoding="ascii", newline="\r\n") as fh:
         fh.write(text)
         fh.flush()
@@ -205,10 +205,10 @@ def _atomic_write_text(path, text):
 
 def _send_and_wait(bridge_dir, cmd_id, fields, timeout=15.0, poll=0.2):
     lines = ["%s=%s" % (k, v) for k, v in fields]
-    cmd_path = os.path.join(bridge_dir, "inbox", "%s.cmd" % cmd_id)
+    cmd_path = os.path.join(bridge_dir, "inbox", "%s.txt" % cmd_id)
     _atomic_write_text(cmd_path, "\n".join(lines) + "\n")
 
-    res_path = os.path.join(bridge_dir, "outbox", "%s.res" % cmd_id)
+    res_path = os.path.join(bridge_dir, "outbox", "%s.txt" % cmd_id)
     deadline = time.monotonic() + timeout
     while time.monotonic() <= deadline:
         if os.path.isfile(res_path):
@@ -308,6 +308,12 @@ def cmd_status(a):
         print("  WARNING: EA FlatTimeUTC (%s UTC) is %d min later than today's profile flat time (%s UTC / %s WIB)."
               % (ea_flat, diff, prof_utc.strftime("%H:%M"), prof_wib.strftime("%H:%M")))
     print("  Positions: %d | Quotes: %d" % (len(positions), len(quotes)))
+    inbox_dir = os.path.join(bdir, "inbox")
+    if os.path.isdir(inbox_dir):
+        old_cmds = sorted(f for f in os.listdir(inbox_dir) if f.lower().endswith(".cmd"))
+        if old_cmds:
+            print("  WARNING: old .cmd files from before 0.2.x: the EA cannot read them; delete them by hand: %s"
+                  % ", ".join(old_cmds))
     return 0
 
 
@@ -542,7 +548,7 @@ def cmd_sync(a):
         if rec.get("status") != "unknown" or not rec.get("command_id"):
             continue
         cid = rec["command_id"]
-        res_path = os.path.join(bdir, "outbox", "%s.res" % cid)
+        res_path = os.path.join(bdir, "outbox", "%s.txt" % cid)
         if not os.path.isfile(res_path):
             continue
         res, _, _ = _read_kv_file(res_path)

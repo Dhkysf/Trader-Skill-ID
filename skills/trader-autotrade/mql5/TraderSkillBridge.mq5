@@ -26,6 +26,7 @@ string g_logged_deals[];
 int    g_flat_minutes = -1;
 int    g_last_flat_day = -1;
 int    g_loss_halted_day = -1;
+datetime g_last_find_err_log = 0;
 
 //+------------------------------------------------------------------+
 //| Demo-only guard: cannot be bypassed by any input                 |
@@ -336,7 +337,7 @@ bool IsStopFilePresent()
   }
 
 //+------------------------------------------------------------------+
-//| Write outbox/<id>.res atomically                                 |
+//| Write outbox/<id>.txt atomically                                 |
 //+------------------------------------------------------------------+
 void WriteResult(string id, string action, string sym, string status, uint retcode, ulong ticket, ulong deal_ticket,
                  double price, double vol, double sl, double tp, int digits, string msg)
@@ -344,7 +345,7 @@ void WriteResult(string id, string action, string sym, string status, uint retco
    Print("TraderSkillBridge: cmd ", id, " ", (action != "" ? action : "-"), " ",
          (sym != "" ? sym : "-"), " -> ", status, " ", msg);
    string tmp = RelPath("outbox\\" + id + ".tmp");
-   string dst = RelPath("outbox\\" + id + ".res");
+   string dst = RelPath("outbox\\" + id + ".txt");
    int fh = FileOpen(tmp, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
    if(fh == INVALID_HANDLE) return;
    if(digits <= 0) digits = 5;
@@ -431,13 +432,21 @@ void WriteStatus()
   }
 
 //+------------------------------------------------------------------+
-//| Process one inbox/<id>.cmd file                                  |
+//| Process one inbox/<id>.txt file                                  |
 //+------------------------------------------------------------------+
 void ProcessCommandFile(string filename)
   {
    string path = RelPath("inbox\\" + filename);
+   ResetLastError();
    int fh = FileOpen(path, FILE_READ | FILE_TXT | FILE_ANSI | FILE_COMMON);
-   if(fh == INVALID_HANDLE) return;
+   if(fh == INVALID_HANDLE)
+     {
+      int err = GetLastError();
+      Print("TraderSkillBridge: FileOpen failed for ", filename, ", error=", err);
+      FolderCreate(RelPath("inbox\\bad"), FILE_COMMON);
+      FileMove(path, FILE_COMMON, RelPath("inbox\\bad\\" + filename), FILE_COMMON | FILE_REWRITE);
+      return;
+     }
 
    string id = "", created_s = "", action = "", sym = "", side = "", comment = "";
    double vol = 0.0, sl = 0.0, tp = 0.0;
@@ -738,7 +747,8 @@ void OnTimer()
 
    string cmds[];
    string fname;
-   long search = FileFindFirst(RelPath("inbox\\*.cmd"), fname, FILE_COMMON);
+   ResetLastError();
+   long search = FileFindFirst(RelPath("inbox\\*.txt"), fname, FILE_COMMON);
    if(search != INVALID_HANDLE)
      {
       do
@@ -747,6 +757,16 @@ void OnTimer()
         }
       while(FileFindNext(search, fname));
       FileFindClose(search);
+     }
+   else
+     {
+      int err = GetLastError();
+      // 5018 = ERR_NO_MORE_FILES, 5019 = ERR_FILE_NOT_EXIST
+      if(err != 0 && err != 5018 && err != 5019 && (now_utc - g_last_find_err_log) >= 60)
+        {
+         Print("TraderSkillBridge: FileFindFirst(inbox\\*.txt) failed, error=", err);
+         g_last_find_err_log = now_utc;
+        }
      }
    int ncmd = ArraySize(cmds);
    if(ncmd > 1) SortStrings(cmds);
