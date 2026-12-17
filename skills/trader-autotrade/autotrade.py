@@ -53,6 +53,8 @@ DEFAULT_AT_STATE_PATH = "trader/state/autotrade_state.json"
 DEFAULT_LOCK_PATH = "trader/state/autotrade.lock"
 DEFAULT_BLACKOUT_PATH = "trader/state/blackout.json"
 DEFAULT_WORK_DIR = "trader/autotrade"
+SEND_TIMEOUT = 15.0
+SEND_POLL = 0.2
 
 DEFAULT_EDGE_GATE = {"min_history_trades": 20, "min_psr": 0.80, "min_avg_r": 0.0}
 DEFAULT_AUTOTRADE = {
@@ -457,26 +459,21 @@ def _find_offline_path(offline_dir, sym, p):
 
 def _load_offline_cached(offline_dir, sym, p):
     """Load, parse, and cache an offline fixture file for fast no-lookahead slicing."""
-    path = None
+    key = ("dir", os.path.abspath(offline_dir), sym)
+    if key in _OFFLINE_CACHE:
+        return _OFFLINE_CACHE[key]
     try:
         raw = timemachine.read_offline(offline_dir, sym, p=p)
     except timemachine.TMError:
         path = _find_offline_path(offline_dir, sym, p)
         if not path:
             raise AutotradeError("no offline fixture for %s in %s" % (sym, offline_dir))
-        key = ("path", os.path.abspath(path), os.path.getmtime(path), os.path.getsize(path))
-        if key in _OFFLINE_CACHE:
-            return _OFFLINE_CACHE[key]
         if path.endswith(".gz"):
             with gzip.open(path, "rt", encoding="utf-8") as fh:
                 raw = fh.read()
         else:
             with open(path, encoding="utf-8") as fh:
                 raw = fh.read()
-    else:
-        key = ("tm", os.path.abspath(offline_dir), sym, len(raw))
-        if key in _OFFLINE_CACHE:
-            return _OFFLINE_CACHE[key]
     doc = json.loads(raw)
     full_chart = entry.parse_chart(raw, sym, p=p)
     close_ts = [int(b["t"]) + 300 for b in full_chart.get("bars", [])]
@@ -682,8 +679,9 @@ def run_cycle(
                     doc, full_chart, close_ts = _load_offline_cached(offline_dir, sym, p)
                     if now_utc is not None:
                         now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+                        lo = bisect.bisect_left(close_ts, now_ts - 48 * 3600)
                         cut = bisect.bisect_right(close_ts, now_ts)
-                        chart = dict(full_chart, bars=full_chart["bars"][:cut])
+                        chart = dict(full_chart, bars=full_chart["bars"][lo:cut])
                         raw_text = None
                     else:
                         chart = full_chart
@@ -851,7 +849,7 @@ def run_cycle(
             send_args = argparse.Namespace(
                 config=config_path, bridge_dir=bdir, now=_fmt_utc(now_utc),
                 orders=orders_path, risk=risk_path, state=state_path, portfolio=portfolio_path,
-                index=1, deviation=20, timeout=15.0, poll=0.2,
+                index=1, deviation=20, timeout=SEND_TIMEOUT, poll=SEND_POLL,
             )
             rc = bridge.cmd_send(send_args)
             decision = "filled" if rc == 0 else "sent"

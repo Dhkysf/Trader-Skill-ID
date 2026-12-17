@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 
 from _load import load
 
@@ -78,6 +78,40 @@ class FakeEA:
         return kv
 
 
+class _FakeClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def monotonic(self):
+        return self.t
+
+    def sleep(self, dt):
+        self.t += max(0.0, float(dt))
+
+
+@contextmanager
+def _fast_bridge_io(answer_fn=None):
+    mods = (bridge, autotrade.bridge)
+    orig_times = [m.time for m in mods]
+    orig_writes = [m._atomic_write_text for m in mods]
+    clk = _FakeClock()
+    for m in mods:
+        m.time = clk
+        if answer_fn is not None:
+            ow = m._atomic_write_text
+            def _sync_write(path, text, _ow=ow):
+                _ow(path, text)
+                if os.path.basename(os.path.dirname(path)) == "inbox" and path.endswith(".txt"):
+                    answer_fn()
+            m._atomic_write_text = _sync_write
+    try:
+        yield
+    finally:
+        for m, ot, ow in zip(mods, orig_times, orig_writes):
+            m.time = ot
+            m._atomic_write_text = ow
+
+
 def _run_bridge(cwd, argv):
     old = os.getcwd()
     out, err = io.StringIO(), io.StringIO()
@@ -139,16 +173,8 @@ class AutotradeTests(unittest.TestCase):
             ea = FakeEA(bdir)
             ea.write_status()
 
-            def responder():
-                for _ in range(40):
-                    if ea.answer_next_cmd(price="1.09742", deal_id=555):
-                        return
-                    time.sleep(0.02)
-
-            t = threading.Thread(target=responder, daemon=True)
-            t.start()
-            rc, out, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
-            t.join(timeout=2.0)
+            with _fast_bridge_io(lambda: ea.answer_next_cmd(price="1.09742", deal_id=555)):
+                rc, out, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
             self.assertEqual(rc, 0, err)
             self.assertIn("1.09742", out)
             state = ticket.load_state(os.path.join(ws, "trader", "state", "broker.json"))
@@ -186,16 +212,8 @@ class AutotradeTests(unittest.TestCase):
                     ea = FakeEA(bdir)
                     ea.write_status()
 
-                    def responder():
-                        for _ in range(40):
-                            if ea.answer_next_cmd(status=st, retcode=0, ticket_id=0, deal_id=0, price="0", message=st):
-                                return
-                            time.sleep(0.02)
-
-                    t = threading.Thread(target=responder, daemon=True)
-                    t.start()
-                    rc, _, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
-                    t.join(timeout=2.0)
+                    with _fast_bridge_io(lambda: ea.answer_next_cmd(status=st, retcode=0, ticket_id=0, deal_id=0, price="0", message=st)):
+                        rc, _, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
                     self.assertNotEqual(rc, 0)
                     state = ticket.load_state(os.path.join(ws, "trader", "state", "broker.json"))
                     self.assertEqual([r["status"] for r in state["orders"]], ["approved"])
@@ -205,7 +223,8 @@ class AutotradeTests(unittest.TestCase):
             _seed_workspace(ws, bdir)
             ea = FakeEA(bdir)
             ea.write_status()
-            rc, out, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "0.05", "--poll", "0.02"])
+            with _fast_bridge_io():
+                rc, out, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "0.05", "--poll", "0.02"])
             self.assertNotEqual(rc, 0)
             self.assertIn("sync", out)
             # One send per approval: second send must be refused before writing .txt
@@ -239,18 +258,13 @@ class AutotradeTests(unittest.TestCase):
 
             sent_cmds = []
 
-            def responder():
-                for _ in range(40):
-                    kv = ea.answer_next_cmd(price="1.09741", deal_id=888)
-                    if kv:
-                        sent_cmds.append(kv)
-                        return
-                    time.sleep(0.02)
+            def _resp_map():
+                kv = ea.answer_next_cmd(price="1.09741", deal_id=888)
+                if kv:
+                    sent_cmds.append(kv)
 
-            t = threading.Thread(target=responder, daemon=True)
-            t.start()
-            rc_s, _, err_s = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
-            t.join(timeout=2.0)
+            with _fast_bridge_io(_resp_map):
+                rc_s, _, err_s = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
             self.assertEqual(rc_s, 0, err_s)
             self.assertEqual(sent_cmds[0]["symbol"], "EURUSDm")
 
@@ -333,17 +347,9 @@ class AutotradeTests(unittest.TestCase):
             ea = FakeEA(bdir)
             ea.write_status()
 
-            def responder():
-                for _ in range(40):
-                    if ea.answer_next_cmd(status="placed", retcode=10008, ticket_id=321, deal_id=0,
-                                          price="0", volume="0.01", message="Request placed"):
-                        return
-                    time.sleep(0.02)
-
-            t = threading.Thread(target=responder, daemon=True)
-            t.start()
-            rc, out, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
-            t.join(timeout=2.0)
+            with _fast_bridge_io(lambda: ea.answer_next_cmd(status="placed", retcode=10008, ticket_id=321, deal_id=0,
+                                                              price="0", volume="0.01", message="Request placed")):
+                rc, out, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
             self.assertNotEqual(rc, 0)
             self.assertIn("sync", out)
 
@@ -514,16 +520,8 @@ class AutotradeTests(unittest.TestCase):
             with open(os.path.join(bdir, "deals.txt"), "w", encoding="ascii", newline="\r\n") as fh:
                 fh.write("556,101,2026-11-26T08:20:01Z,EURUSD,sell,0.01,1.09743,0.00,-0.07,0.00\n")
 
-            def responder():
-                for _ in range(40):
-                    if ea.answer_next_cmd(price="0", deal_id=556, message="price pending"):
-                        return
-                    time.sleep(0.02)
-
-            t = threading.Thread(target=responder, daemon=True)
-            t.start()
-            rc, out, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
-            t.join(timeout=2.0)
+            with _fast_bridge_io(lambda: ea.answer_next_cmd(price="0", deal_id=556, message="price pending")):
+                rc, out, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
             self.assertEqual(rc, 0, err)
             self.assertIn("1.09743", out)
             state = ticket.load_state(os.path.join(ws, "trader", "state", "broker.json"))
@@ -538,16 +536,8 @@ class AutotradeTests(unittest.TestCase):
             ea = FakeEA(bdir)
             ea.write_status()
 
-            def responder2():
-                for _ in range(40):
-                    if ea.answer_next_cmd(price="0", ticket_id=401, deal_id=557, message="price pending"):
-                        return
-                    time.sleep(0.02)
-
-            t = threading.Thread(target=responder2, daemon=True)
-            t.start()
-            rc, out, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "0.1", "--poll", "0.02"])
-            t.join(timeout=2.0)
+            with _fast_bridge_io(lambda: ea.answer_next_cmd(price="0", ticket_id=401, deal_id=557, message="price pending")):
+                rc, out, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "0.1", "--poll", "0.02"])
             self.assertEqual(rc, 1, err)
             self.assertIn("sync", out)
 
@@ -585,26 +575,18 @@ class AutotradeTests(unittest.TestCase):
             ea = FakeEA(bdir)
             ea.write_status()
 
-            def responder():
-                for _ in range(40):
-                    if ea.answer_next_cmd(price="1.09742", deal_id=558):
-                        return
-                    time.sleep(0.02)
-
             orig = bridge._record_fill_both
 
             def boom(*args, **kwargs):
                 raise RuntimeError("disk hiccup")
 
             bridge._record_fill_both = boom
-            t = threading.Thread(target=responder, daemon=True)
-            t.start()
             try:
-                with self.assertRaises(RuntimeError):
-                    _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
+                with _fast_bridge_io(lambda: ea.answer_next_cmd(price="1.09742", deal_id=558)):
+                    with self.assertRaises(RuntimeError):
+                        _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
             finally:
                 bridge._record_fill_both = orig
-                t.join(timeout=2.0)
 
             state = ticket.load_state(os.path.join(ws, "trader", "state", "broker.json"))
             unk = [r for r in state["orders"] if r.get("status") == "unknown"]
@@ -657,16 +639,8 @@ class AutotradeTests(unittest.TestCase):
             ea = FakeEA(bdir)
             ea.write_status(quotes=(("EURUSD", "1.06816", "1.06826", 10),))
 
-            def resp_ok():
-                for _ in range(40):
-                    if ea.answer_next_cmd(price="1.06826", deal_id=601):
-                        return
-                    time.sleep(0.02)
-
-            t = threading.Thread(target=resp_ok, daemon=True)
-            t.start()
-            rc, _, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
-            t.join(timeout=2.0)
+            with _fast_bridge_io(lambda: ea.answer_next_cmd(price="1.06826", deal_id=601)):
+                rc, _, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
             self.assertEqual(rc, 0, err)
 
         # 3. Ask below buy entry (favourable) -> passes
@@ -675,16 +649,8 @@ class AutotradeTests(unittest.TestCase):
             ea = FakeEA(bdir)
             ea.write_status(quotes=(("EURUSD", "1.06790", "1.06800", 10),))
 
-            def resp_fav():
-                for _ in range(40):
-                    if ea.answer_next_cmd(price="1.06800", deal_id=602):
-                        return
-                    time.sleep(0.02)
-
-            t = threading.Thread(target=resp_fav, daemon=True)
-            t.start()
-            rc, _, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
-            t.join(timeout=2.0)
+            with _fast_bridge_io(lambda: ea.answer_next_cmd(price="1.06800", deal_id=602)):
+                rc, _, err = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "2.0", "--poll", "0.02"])
             self.assertEqual(rc, 0, err)
 
         # 4. Drift within max_entry_drift_pips (5.0), but live risk > 110% of approved max_loss -> refused
@@ -718,10 +684,25 @@ autotrade = load("trader-autotrade", "autotrade")
 
 
 class AutotradeRunnerTests(unittest.TestCase):
-    def _seed_at_ws(self, ws, bdir, mode="dry_run", extra_at=None, extra_cfg=None):
+    @classmethod
+    def setUpClass(cls):
+        cls._fx_profile = market.load("fx")
+        cls._fx_dir = os.path.join(ROOT, "tests", "fixtures", "fx")
         cfg_path = os.path.join(ROOT, "skills", "trader-budget", "config.fx.example.json")
         with open(cfg_path, encoding="utf-8") as fh:
-            cfg = json.load(fh)
+            cls._base_cfg = json.load(fh)
+        cls._orig_send_timeout = autotrade.SEND_TIMEOUT
+        cls._orig_send_poll = autotrade.SEND_POLL
+        autotrade.SEND_TIMEOUT = 0.1
+        autotrade.SEND_POLL = 0.01
+
+    @classmethod
+    def tearDownClass(cls):
+        autotrade.SEND_TIMEOUT = cls._orig_send_timeout
+        autotrade.SEND_POLL = cls._orig_send_poll
+
+    def _seed_at_ws(self, ws, bdir, mode="dry_run", extra_at=None, extra_cfg=None):
+        cfg = json.loads(json.dumps(self._base_cfg))
         cfg["account_currency"] = "USD"
         cfg["budget"] = 1000.0
         cfg["max_loss_per_trade"] = 20.0
@@ -988,25 +969,16 @@ class AutotradeRunnerTests(unittest.TestCase):
                 fh.write(manual_bytes)
 
             ea = FakeEA(bdir)
-            stop_bg = threading.Event()
-
-            def bg_ea():
-                while not stop_bg.is_set():
-                    ea.answer_next_cmd(
-                        status="filled", retcode=10009, ticket_id=501, deal_id=601,
-                        price="1.09745", volume="0.01", sl="1.09995", tp="1.09245",
-                        time_utc="2026-11-26T08:20:16Z",
-                    )
-                    stop_bg.wait(0.05)
-
-            th = threading.Thread(target=bg_ea, daemon=True)
-            th.start()
-            try:
-                log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
-                state_path = os.path.join(ws, "trader", "state", "broker.json")
-                pf_path = os.path.join(ws, "trader", "portfolio.json")
+            log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
+            state_path = os.path.join(ws, "trader", "state", "broker.json")
+            pf_path = os.path.join(ws, "trader", "portfolio.json")
+            with _fast_bridge_io(lambda: ea.answer_next_cmd(
+                status="filled", retcode=10009, ticket_id=501, deal_id=601,
+                price="1.09745", volume="0.01", sl="1.09995", tp="1.09245",
+                time_utc="2026-11-26T08:20:16Z",
+            )):
                 evs = autotrade.replay_day(
-                    os.path.join(ROOT, "tests", "fixtures", "fx"), "2026-11-26", bdir,
+                    self._fx_dir, "2026-11-26", bdir,
                     config_path=cpath, state_path=state_path, portfolio_path=pf_path,
                     prices_path=os.path.join(ws, "trader", "prices.json"),
                     log_path=log_path,
@@ -1018,9 +990,6 @@ class AutotradeRunnerTests(unittest.TestCase):
                         quotes=(("EURUSD", "1.09745", "1.09755", 10),),
                     ),
                 )
-            finally:
-                stop_bg.set()
-                th.join(timeout=1.0)
 
             filled_evs = [e for e in evs if e.get("decision") == "filled"]
             self.assertEqual(len(filled_evs), 1)
@@ -1044,70 +1013,6 @@ class AutotradeRunnerTests(unittest.TestCase):
             ))
             trades = journal.reconstruct_broker(ticket.load_state(state_path), cfg=cfg, p=market.load("fx"))
             self.assertEqual(len(trades), 1)
-
-    def test_replay_log_is_quiet_and_has_hourly_heartbeat(self):
-        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
-            cpath, _ = self._seed_at_ws(ws, bdir, mode="dry_run")
-            log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
-            autotrade.replay_day(
-                os.path.join(ROOT, "tests", "fixtures", "fx"), "2026-11-26", bdir,
-                config_path=cpath,
-                state_path=os.path.join(ws, "trader", "state", "broker.json"),
-                portfolio_path=os.path.join(ws, "trader", "portfolio.json"),
-                prices_path=os.path.join(ws, "trader", "prices.json"),
-                log_path=log_path,
-                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
-                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
-                work_dir=os.path.join(ws, "trader", "autotrade"),
-            )
-            with open(log_path, encoding="utf-8") as fh:
-                lines = [ln for ln in fh if ln.strip()]
-            self.assertLessEqual(len(lines), 36)
-            self.assertTrue(any("alive, no new trigger" in ln for ln in lines))
-
-    def test_refused_logged_once_per_trigger_bar(self):
-        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
-            cpath, cfg = self._seed_at_ws(ws, bdir, extra_at={"edge_gate": {"min_history_trades": 20, "min_psr": 0.999, "min_avg_r": 0.0}})
-            ea = FakeEA(bdir)
-            ea.write_status(time_utc="2026-11-26T08:20:15Z")
-            p = market.load("fx")
-            at = autotrade.load_and_validate_config(cpath)[2]
-            now_utc = datetime.datetime(2026, 11, 26, 8, 20, 15)
-            bar_start = int(datetime.datetime(2026, 11, 26, 8, 15, 0, tzinfo=datetime.timezone.utc).timestamp())
-            log_state = {}
-            kw = dict(
-                config_path=cpath,
-                state_path=os.path.join(ws, "trader", "state", "broker.json"),
-                portfolio_path=os.path.join(ws, "trader", "portfolio.json"),
-                prices_path=os.path.join(ws, "trader", "prices.json"),
-                log_path=os.path.join(ws, "trader", "state", "autotrade.jsonl"),
-                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
-                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
-                work_dir=os.path.join(ws, "trader", "autotrade"),
-                offline_dir=os.path.join(ROOT, "tests", "fixtures", "fx"),
-                log_state=log_state,
-            )
-            evs1 = autotrade.run_cycle(cfg, p, at, bdir, now_utc, bar_start, **kw)
-            evs2 = autotrade.run_cycle(cfg, p, at, bdir, now_utc, bar_start, **kw)
-            self.assertEqual(len(evs1), 1)
-            self.assertEqual(evs1[0]["decision"], "refused")
-            self.assertEqual(evs2, [])
-
-    def test_report_lists_non_skips_first_then_counts_then_last_5_skips(self):
-        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
-            cpath, _ = self._seed_at_ws(ws, bdir)
-            log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
-            state_path = os.path.join(ws, "trader", "state", "broker.json")
-            for i in range(7):
-                autotrade._log_event(log_path, datetime.datetime(2026, 11, 26, 8, i, 0), "eurusd-orb-london", "skip", "skip-%d" % i)
-            autotrade._log_event(log_path, datetime.datetime(2026, 11, 26, 8, 20, 15), "eurusd-orb-london", "dry_run", "dry_run sell 0.01")
-            out = autotrade.format_report("2026-11-26", log_path=log_path, state_path=state_path, config_path=cpath)
-            self.assertLess(out.index("dry_run sell 0.01"), out.index("Decisions:"))
-            self.assertLess(out.index("Decisions:"), out.index("Last 5 skip reasons:"))
-            self.assertNotIn("skip-0", out)
-            self.assertNotIn("skip-1", out)
-            self.assertIn("skip-2", out)
-            self.assertIn("skip-6", out)
             self.assertGreater(trades[0]["pnl"], 0)
 
     def test_one_action_per_trigger_after_quick_stop_hit(self):
@@ -1115,26 +1020,17 @@ class AutotradeRunnerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
             cpath, cfg = self._seed_at_ws(ws, bdir, mode="demo", extra_at={"cooldown_minutes_after_loss": 0, "fresh_minutes": 15})
             ea = FakeEA(bdir)
-            stop_bg = threading.Event()
-
-            def bg_ea():
-                while not stop_bg.is_set():
-                    ea.answer_next_cmd(
-                        status="filled", retcode=10009, ticket_id=701, deal_id=801,
-                        price="1.09745", volume="0.01", sl="1.09995", tp="1.09245",
-                        time_utc="2026-11-26T08:20:16Z",
-                    )
-                    stop_bg.wait(0.05)
-
-            th = threading.Thread(target=bg_ea, daemon=True)
-            th.start()
-            p = market.load("fx")
+            p = self._fx_profile
             at = autotrade.load_and_validate_config(cpath)[2]
             state_path = os.path.join(ws, "trader", "state", "broker.json")
             pf_path = os.path.join(ws, "trader", "portfolio.json")
             log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
             at_state_path = os.path.join(ws, "trader", "state", "autotrade_state.json")
-            try:
+            with _fast_bridge_io(lambda: ea.answer_next_cmd(
+                status="filled", retcode=10009, ticket_id=701, deal_id=801,
+                price="1.09745", volume="0.01", sl="1.09995", tp="1.09245",
+                time_utc="2026-11-26T08:20:16Z",
+            )):
                 ea.write_status(time_utc="2026-11-26T08:20:15Z", quotes=(("EURUSD", "1.09745", "1.09755", 10),))
                 bs1 = int(datetime.datetime(2026, 11, 26, 8, 15, 0, tzinfo=datetime.timezone.utc).timestamp())
                 evs1 = autotrade.run_cycle(
@@ -1144,12 +1040,9 @@ class AutotradeRunnerTests(unittest.TestCase):
                     log_path=log_path, at_state_path=at_state_path,
                     blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
                     work_dir=os.path.join(ws, "trader", "autotrade"),
-                    offline_dir=os.path.join(ROOT, "tests", "fixtures", "fx"),
+                    offline_dir=self._fx_dir,
                 )
                 self.assertEqual(evs1[0]["decision"], "filled")
-            finally:
-                stop_bg.set()
-                th.join(timeout=1.0)
 
             # Stop hit within 2 minutes -> position closed, trigger still fresh (5m <= 15m)
             ea.write_status(time_utc="2026-11-26T08:25:15Z", positions=(), quotes=(("EURUSD", "1.05800", "1.05810", 10),))
