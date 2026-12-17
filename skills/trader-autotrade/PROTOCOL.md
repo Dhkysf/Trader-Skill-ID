@@ -1,0 +1,91 @@
+# MT5 File Bridge Protocol (Demo Only)
+
+Plain-ASCII `key=value` file protocol between `bridge.py` (Python stdlib) and `TraderSkillBridge.mq5` (MQL5 Expert Advisor).
+
+## 1. Folder and Encoding
+
+- **Default folder**: `%APPDATA%\MetaQuotes\Terminal\Common\Files\TraderSkillID\`
+  - MQL5 uses `FILE_COMMON` with relative path `TraderSkillID\...`.
+  - Python resolves `%APPDATA%` and allows override via `--bridge-dir` or `config.json` `autotrade.bridge_dir`.
+- **Encoding**: Plain ASCII text (`FILE_TXT | FILE_ANSI` in MQL5; `encoding="ascii"` / `"utf-8"` in Python), LF line endings, one `key=value` per line. No JSON in MQL5.
+- **Timestamps**: UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` (e.g. `2026-11-26T08:20:05Z`).
+
+## 2. Subfolders and Files
+
+### `inbox/<id>.cmd` (Python -> EA)
+Python writes `inbox/<id>.tmp` first, flushes, and atomically renames to `inbox/<id>.cmd`. The EA only scans `*.cmd` and never reads `.tmp`.
+
+Fields:
+- `id`: unique command ID (e.g. `20261126082005-a1b2c3d4-0001`)
+- `created_utc`: UTC ISO timestamp when written
+- `action`: `open` | `close` | `close_all`
+- `symbol`: broker symbol (after `autotrade.symbol_map` / `SymbolSuffix`, e.g. `EURUSDm`)
+- `side`: `buy` | `sell` (required for `open`)
+- `volume`: lot size (e.g. `0.01`, required for `open`)
+- `sl`: stop-loss price (required > 0 for `open`)
+- `tp`: take-profit price (required > 0 for `open`)
+- `deviation_points`: max slippage in points (e.g. `20`)
+- `comment`: short ASCII order comment
+
+### `outbox/<id>.res` (EA -> Python)
+The EA writes `outbox/<id>.tmp` and moves/renames to `outbox/<id>.res` (`FILE_COMMON | FILE_REWRITE`).
+
+Fields:
+- `id`: matching command ID
+- `status`: `filled` | `rejected` | `expired` | `error`
+- `retcode`: MT5 trade server retcode (`0` on local validation reject/expire)
+- `ticket`: MT5 order/position ticket (`0` if not placed)
+- `deal_ticket`: MT5 deal ticket (`0` if not filled)
+- `price`: actual fill price (`0` if not filled)
+- `volume`: actual filled volume (`0` if not filled)
+- `sl`: stop-loss price
+- `tp`: take-profit price
+- `time_utc`: UTC ISO timestamp of result
+- `message`: short ASCII reason or `ok`
+
+### Command Expiry, Deduplication, and Ghost Orders
+- **EA expiry**: if `TimeGMT() - created_utc > 10` seconds, the EA does not execute the command and writes `status=expired` to `outbox/<id>.res`.
+- **EA deduplication**: the EA records every processed `id` in `processed_ids.txt` (one ID per line) and never executes the same `id` twice.
+- **Python timeout**: `bridge.py send` waits up to 15 seconds for `outbox/<id>.res`. If no `.res` arrives in time, Python records `status="unknown"` for that order in `trader/state/broker.json`, never resends, and instructs the user to run `bridge.py sync` and `bridge.py positions`. A late `.res` (or deal in `deals.txt`) is picked up idempotently by `bridge.py sync`.
+
+### `status.txt` (EA -> Python, rewritten every 2 s)
+Rewritten atomically via `status.tmp` -> `status.txt`.
+
+Scalar fields:
+- `time_utc`: current UTC ISO timestamp
+- `login`: MT5 account login
+- `server`: MT5 broker server name
+- `trade_mode`: `demo` | `real` | `contest`
+- `balance`: account balance
+- `equity`: account equity
+- `currency`: account currency (e.g. `USD`)
+- `terminal_trade_allowed`: `0` | `1`
+- `ea_trade_allowed`: `0` | `1`
+- `stopped`: `0` | `1` (1 when `STOP` file is present)
+- `flat_time_utc`: EA `FlatTimeUTC` input (`HH:MM`)
+
+Repeating lines:
+- `position=<ticket>,<symbol>,<side>,<volume>,<open_price>,<sl>,<tp>,<profit>` (only positions matching EA `MagicNumber`; `symbol` is broker symbol)
+- `quote=<symbol>,<bid>,<ask>,<spread_points>` (one per symbol in EA `AllowedSymbols` + `SymbolSuffix`)
+
+### `deals.txt` (EA -> Python, append-only)
+One comma-separated line per deal matching `MagicNumber` (`DEAL_ENTRY_IN`, `DEAL_ENTRY_OUT`, `DEAL_ENTRY_INOUT`):
+`<deal_ticket>,<position_id>,<time_utc>,<symbol>,<side>,<volume>,<price>,<profit>,<commission>,<swap>`
+
+- Appended by `OnTradeTransaction` (`TRADE_TRANSACTION_DEAL_ADD`).
+- **EA restart recovery**: in `OnInit()`, after verifying `ACCOUNT_TRADE_MODE_DEMO`, the EA calls `HistorySelect` for the current UTC day and appends any deal matching `MagicNumber` whose `deal_ticket` is not already in `deals.txt`.
+
+### `STOP` (Kill Switch)
+Empty or short text file at `<bridge_dir>\STOP`. While present, the EA closes all positions with its `MagicNumber` and refuses all new `open` commands until `STOP` is deleted (`bridge.py resume`).
+
+## 3. Demo-Only and Safety Rules
+
+1. **Demo-only enforced twice**:
+   - EA refuses to initialize or trade unless `AccountInfoInteger(ACCOUNT_TRADE_MODE) == ACCOUNT_TRADE_MODE_DEMO`. No input can disable this.
+   - Python refuses any command if `status.txt` `trade_mode != demo` or heartbeat age > 10 s.
+2. **Broker symbol mapping**:
+   - Config `autotrade.symbol_map` (e.g. `{"EURUSD": "EURUSDm"}`) and EA `SymbolSuffix` (e.g. `"m"`).
+   - `.cmd` carries the broker symbol; Python maps `status.txt` and `deals.txt` broker symbols back to pack symbols.
+3. **Flat time & DST**:
+   - NY rollover 16:45 ET = `21:45` UTC (winter/EST, 04:45 WIB) and `20:45` UTC (summer/EDT, 03:45 WIB).
+   - `bridge.py status` warns if EA `flat_time_utc` is later than today's FX profile flat time; `bridge.py send` refuses if it is more than 5 minutes later.
