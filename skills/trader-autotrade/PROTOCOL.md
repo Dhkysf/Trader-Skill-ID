@@ -7,13 +7,13 @@ Plain-ASCII `key=value` file protocol between `bridge.py` (Python stdlib) and `T
 - **Default folder**: `%APPDATA%\MetaQuotes\Terminal\Common\Files\TraderSkillID\`
   - MQL5 uses `FILE_COMMON` with relative path `TraderSkillID\...`.
   - Python resolves `%APPDATA%` and allows override via `--bridge-dir` or `config.json` `autotrade.bridge_dir`.
-- **Encoding**: Plain ASCII text (`FILE_TXT | FILE_ANSI` in MQL5; `encoding="ascii"` / `"utf-8"` in Python), one `key=value` per line. No JSON in MQL5. Python writes LF; MQL5 `FILE_TXT` writes CRLF (`\r\n`), and both the EA (`FileReadString` + trim) and `bridge.py` (`.strip()`) handle LF and CRLF.
+- **Encoding**: Plain ASCII text (`FILE_TXT | FILE_ANSI` in MQL5; `encoding="ascii"` / `"utf-8"` in Python), one `key=value` per line. No JSON in MQL5. Files the EA reads (`.cmd`, `STOP`) MUST use CRLF (`\r\n`) because MQL5 `FileReadString` in `FILE_TXT` mode reads up to `\r\n`. Python readers (`.strip()`) accept both LF and CRLF, and the EA also splits stray `\n`/`\r` as defence in depth.
 - **Timestamps**: UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` (e.g. `2026-11-26T08:20:05Z`).
 
 ## 2. Subfolders and Files
 
 ### `inbox/<id>.cmd` (Python -> EA)
-Python writes `inbox/<id>.tmp` first, flushes, and atomically renames to `inbox/<id>.cmd`. The EA only scans `*.cmd` and never reads `.tmp`.
+Python writes `inbox/<id>.tmp` first, flushes, and atomically renames to `inbox/<id>.cmd`. The EA only scans `*.cmd` and never reads `.tmp`. `id` must be 1-64 chars using only letters, digits, `-`, and `_`; if invalid or missing, the EA moves the file to `inbox/bad/<original name>` and prints a line in the Experts tab.
 
 Fields:
 - `id`: unique command ID (e.g. `20261126082005-a1b2c3d4-0001`)
@@ -48,6 +48,7 @@ Fields:
 - **EA expiry**: if `TimeGMT() - created_utc > 10` seconds, the EA does not execute the command and writes `status=expired` to `outbox/<id>.res`.
 - **EA deduplication**: the EA records every processed `id` in `processed_ids.txt` (one ID per line) and never executes the same `id` twice.
 - **Python timeout**: `bridge.py send` waits up to 15 seconds for `outbox/<id>.res`. If no `.res` arrives in time, Python records `status="unknown"` for that order in `trader/state/broker.json`, never resends, and instructs the user to run `bridge.py sync` and `bridge.py positions`. A late `.res` (or deal in `deals.txt`) is picked up idempotently by `bridge.py sync`.
+- **Resolving `unknown` / `placed` as `not_sent`**: `bridge.py resolve --index N --not-sent` marks an `unknown` or `placed` order as `not_sent` (with `--reason`), only if `status.txt` shows no open position for that symbol and `deals.txt` has no deal for that symbol at or after the command's `created_utc`. Once resolved, the user can approve and send a fresh ticket.
 
 ### `status.txt` (EA -> Python, rewritten every 2 s)
 Rewritten atomically via `status.tmp` -> `status.txt`.

@@ -195,8 +195,9 @@ def _atomic_write_text(path, text):
     d = os.path.dirname(path)
     if d:
         os.makedirs(d, exist_ok=True)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     tmp = path[:-4] + ".tmp" if path.endswith(".cmd") else (path + ".tmp")
-    with open(tmp, "w", encoding="ascii", newline="\n") as fh:
+    with open(tmp, "w", encoding="ascii", newline="\r\n") as fh:
         fh.write(text)
         fh.flush()
     os.replace(tmp, path)
@@ -234,6 +235,16 @@ def _has_prior_send(state, fp, today):
         if rec.get("fingerprint") == fp and ticket.rec_day(rec) == today:
             if rec.get("status") in ("sent", "placed", "filled", "unknown"):
                 return rec
+    return None
+
+
+def _record_created_utc(rec):
+    ts = _parse_utc(rec.get("created_utc"))
+    if ts is not None:
+        return ts
+    m = re.match(r"^(\d{14})-", str(rec.get("command_id") or ""))
+    if m:
+        return datetime.datetime.strptime(m.group(1), "%Y%m%d%H%M%S")
     return None
 
 
@@ -420,7 +431,7 @@ def cmd_send(a):
             "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
             "fingerprint": fp, "symbol": sym, "side": str(order.get("side", "")).lower(),
             "qty": ticket._str_num(vol), "status": "unknown", "command_id": cmd_id,
-            "broker": "mt5-demo",
+            "created_utc": _fmt_utc(now_utc), "broker": "mt5-demo",
         })
         ticket.write_json(a.state, state)
         print("TIMEOUT waiting for MT5 result (id=%s). Recorded status 'unknown'; do NOT resend." % cmd_id)
@@ -434,7 +445,7 @@ def cmd_send(a):
             "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
             "fingerprint": fp, "symbol": sym, "side": str(order.get("side", "")).lower(),
             "qty": ticket._str_num(vol), "status": "placed", "command_id": cmd_id,
-            "broker": "mt5-demo",
+            "created_utc": _fmt_utc(now_utc), "broker": "mt5-demo",
         }
         if res.get("ticket") and str(res.get("ticket")) != "0":
             entry["mt5_ticket"] = str(res.get("ticket"))
@@ -602,6 +613,70 @@ def cmd_sync(a):
     return 0
 
 
+def cmd_resolve(a):
+    if not a.not_sent:
+        raise BridgeError("pass --not-sent to resolve an unknown or placed order")
+    cfg, p = _load_cfg_and_profile(a.config)
+    bdir = _resolve_bridge_dir(a.bridge_dir, cfg)
+    now_utc = ticket.parse_now(a.now, p=p)
+    today = market.to_local(p, now_utc).date().isoformat()
+
+    orders_doc = ticket.read_json(a.orders, "orders")
+    orders = orders_doc.get("orders") if isinstance(orders_doc, dict) else orders_doc
+    order = ticket._pick(orders, a.index)
+    sym = _require_fx_symbol(p, order.get("symbol"))
+    fp = ticket.fingerprint(order)
+
+    state = ticket.load_state(a.state)
+    rec = ticket.latest(state, fp, today)
+    if not rec or rec.get("status") not in ("unknown", "placed"):
+        raise BridgeError("order %d latest record today is %r (expected 'unknown' or 'placed')"
+                          % (a.index, rec.get("status") if rec else None))
+
+    created_utc = _record_created_utc(rec)
+    if created_utc is None:
+        raise BridgeError("cannot determine created_utc for order %d (command_id=%r)"
+                          % (a.index, rec.get("command_id")))
+
+    _, positions, _, _ = read_status(bdir, now_utc)
+    for pos in positions:
+        if to_pack_symbol(cfg, p, pos["symbol"]) == sym:
+            raise BridgeError("refused: status.txt shows open %s position #%s (%s %.2f); run `bridge.py sync`"
+                              % (sym, pos["ticket"], pos["side"], pos["volume"]))
+
+    deals_path = os.path.join(bdir, "deals.txt")
+    if os.path.isfile(deals_path):
+        with open(deals_path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                cols = [c.strip() for c in line.split(",")]
+                if len(cols) < 10:
+                    continue
+                dt_id, _pos_id, t_str, bsym = cols[:4]
+                if to_pack_symbol(cfg, p, bsym) != sym:
+                    continue
+                t_utc = _parse_utc(t_str)
+                if t_utc is None or t_utc >= created_utc:
+                    raise BridgeError("refused: deals.txt has %s deal #%s at %s (>= created_utc %s); run `bridge.py sync`"
+                                      % (sym, dt_id, t_str, _fmt_utc(created_utc)))
+
+    state.setdefault("orders", []).append({
+        "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
+        "fingerprint": fp, "symbol": sym,
+        "side": rec.get("side") or str(order.get("side", "")).lower(),
+        "qty": rec.get("qty") or ticket._str_num(ticket._f(order.get("qty")) or 0),
+        "status": "not_sent", "command_id": rec.get("command_id"),
+        "reason": a.reason, "broker": "mt5-demo",
+    })
+    ticket.write_json(a.state, state)
+    print("Resolved order %d (%s, id=%s) as 'not_sent': %s"
+          % (a.index, sym, rec.get("command_id"), a.reason))
+    print("You can now approve and send a fresh ticket for order %d." % a.index)
+    return 0
+
+
 # ---------------------------------------------------------------- CLI
 
 def main(argv=None):
@@ -642,10 +717,18 @@ def main(argv=None):
     py.add_argument("--state", default="trader/state/broker.json")
     py.add_argument("--portfolio", default="trader/portfolio.json")
 
+    pr = sub.add_parser("resolve", help="Mark an unknown/placed order as not_sent after verifying no position or deal")
+    pr.add_argument("--index", type=int, required=True)
+    pr.add_argument("--not-sent", action="store_true", dest="not_sent")
+    pr.add_argument("--reason", default="confirmed no position in status.txt and no deal in deals.txt")
+    pr.add_argument("--orders", default="trader/orders.json")
+    pr.add_argument("--state", default="trader/state/broker.json")
+
     args = ap.parse_args(argv)
     handlers = {
         "status": cmd_status, "quote": cmd_quote, "positions": cmd_positions,
-        "send": cmd_send, "close": cmd_close, "stop": cmd_stop, "resume": cmd_resume, "sync": cmd_sync,
+        "send": cmd_send, "close": cmd_close, "stop": cmd_stop, "resume": cmd_resume,
+        "sync": cmd_sync, "resolve": cmd_resolve,
     }
     try:
         return handlers[args.cmd](args)

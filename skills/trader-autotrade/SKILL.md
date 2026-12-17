@@ -6,7 +6,7 @@ description: >
   close positions, trigger STOP, and sync fills into trader/state/broker.json.
   Requires trader-risk PASS and explicit per-order "yes". Not financial advice.
 metadata:
-  argument-hint: "[status|quote|send|positions|close|stop|resume|sync]"
+  argument-hint: "[status|quote|send|positions|close|stop|resume|sync|resolve]"
 ---
 
 # trader-autotrade
@@ -34,6 +34,7 @@ python "<skill-dir>/bridge.py" close --all
 python "<skill-dir>/bridge.py" stop
 python "<skill-dir>/bridge.py" resume
 python "<skill-dir>/bridge.py" sync
+python "<skill-dir>/bridge.py" resolve --index 1 --not-sent
 ```
 
 ## Safety rules
@@ -73,6 +74,7 @@ python "<skill-dir>/bridge.py" sync
 ## Manual Verification Checklist
 
 - `bridge.py status` shows `server_offset_sec` (e.g. `7200` for GMT+2 or `10800` for GMT+3).
+- A new `.cmd` disappears within 2 s and an Experts line appears.
 - After a losing demo trade, `today_pnl` in the MT5 Experts log matches MT5 History for today's UTC day.
 - Each `deals.txt` `time_utc` equals MT5 History deal time minus `server_offset_sec`.
 

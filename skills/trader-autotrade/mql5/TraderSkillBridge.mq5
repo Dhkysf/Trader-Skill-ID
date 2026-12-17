@@ -158,6 +158,20 @@ bool IsSymbolAllowed(string sym)
    return ArrayContains(g_symbols, sym);
   }
 
+bool IsValidCommandId(string id)
+  {
+   int len = StringLen(id);
+   if(len <= 0 || len > 64) return false;
+   for(int i = 0; i < len; i++)
+     {
+      ushort ch = StringGetCharacter(id, i);
+      bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+      if(!ok) return false;
+     }
+   return true;
+  }
+
 //+------------------------------------------------------------------+
 //| Processed IDs & Deals persistence                                |
 //+------------------------------------------------------------------+
@@ -324,9 +338,11 @@ bool IsStopFilePresent()
 //+------------------------------------------------------------------+
 //| Write outbox/<id>.res atomically                                 |
 //+------------------------------------------------------------------+
-void WriteResult(string id, string status, uint retcode, ulong ticket, ulong deal_ticket,
+void WriteResult(string id, string action, string sym, string status, uint retcode, ulong ticket, ulong deal_ticket,
                  double price, double vol, double sl, double tp, int digits, string msg)
   {
+   Print("TraderSkillBridge: cmd ", id, " ", (action != "" ? action : "-"), " ",
+         (sym != "" ? sym : "-"), " -> ", status, " ", msg);
    string tmp = RelPath("outbox\\" + id + ".tmp");
    string dst = RelPath("outbox\\" + id + ".res");
    int fh = FileOpen(tmp, FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
@@ -429,29 +445,48 @@ void ProcessCommandFile(string filename)
 
    while(!FileIsEnding(fh))
      {
-      string line = FileReadString(fh);
-      int eq = StringFind(line, "=");
-      if(eq <= 0) continue;
-      string k = StringSubstr(line, 0, eq);
-      string v = StringSubstr(line, eq + 1);
-      StringTrimLeft(k); StringTrimRight(k);
-      StringTrimLeft(v); StringTrimRight(v);
-      if(k == "id") id = v;
-      else if(k == "created_utc") created_s = v;
-      else if(k == "action") action = v;
-      else if(k == "symbol") sym = v;
-      else if(k == "side") side = v;
-      else if(k == "volume") vol = StringToDouble(v);
-      else if(k == "sl") sl = StringToDouble(v);
-      else if(k == "tp") tp = StringToDouble(v);
-      else if(k == "deviation_points") dev = (int)StringToInteger(v);
-      else if(k == "comment") comment = v;
+      string raw_line = FileReadString(fh);
+      StringReplace(raw_line, "\r", "\n");
+      string sublines[];
+      int nsub = StringSplit(raw_line, '\n', sublines);
+      for(int i = 0; i < nsub; i++)
+        {
+         string line = sublines[i];
+         int eq = StringFind(line, "=");
+         if(eq <= 0) continue;
+         string k = StringSubstr(line, 0, eq);
+         string v = StringSubstr(line, eq + 1);
+         StringTrimLeft(k); StringTrimRight(k);
+         StringTrimLeft(v); StringTrimRight(v);
+         if(k == "id") id = v;
+         else if(k == "created_utc") created_s = v;
+         else if(k == "action") action = v;
+         else if(k == "symbol") sym = v;
+         else if(k == "side") side = v;
+         else if(k == "volume") vol = StringToDouble(v);
+         else if(k == "sl") sl = StringToDouble(v);
+         else if(k == "tp") tp = StringToDouble(v);
+         else if(k == "deviation_points") dev = (int)StringToInteger(v);
+         else if(k == "comment") comment = v;
+        }
      }
    FileClose(fh);
+
+   if(!IsValidCommandId(id))
+     {
+      FolderCreate(RelPath("inbox\\bad"), FILE_COMMON);
+      string bad_dst = RelPath("inbox\\bad\\" + filename);
+      FileMove(path, FILE_COMMON, bad_dst, FILE_COMMON | FILE_REWRITE);
+      Print("TraderSkillBridge: moved bad cmd file to inbox\\bad\\", filename, " (invalid or missing id)");
+      return;
+     }
    FileDelete(path, FILE_COMMON);
 
-   if(id == "") return;
-   if(ArrayContains(g_processed_ids, id)) return;
+   if(ArrayContains(g_processed_ids, id))
+     {
+      Print("TraderSkillBridge: duplicate cmd ", id, " ignored");
+      return;
+     }
    RecordProcessedId(id);
 
    int digits = (sym != "") ? (int)SymbolInfoInteger(sym, SYMBOL_DIGITS) : 5;
@@ -460,26 +495,26 @@ void ProcessCommandFile(string filename)
    datetime created_ts = ParseUtcIso(created_s);
    if(created_ts == 0 || (TimeGMT() - created_ts) > 10)
      {
-      WriteResult(id, "expired", 0, 0, 0, 0.0, vol, sl, tp, digits, "command older than 10s");
+      WriteResult(id, action, sym, "expired", 0, 0, 0, 0.0, vol, sl, tp, digits, "command older than 10s");
       return;
      }
 
    if(!IsDemoAccount())
      {
-      WriteResult(id, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "demo-only: non-demo account");
+      WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "demo-only: non-demo account");
       return;
      }
 
    if(!TerminalInfoInteger(TERMINAL_TRADE_ALLOWED) || !MQLInfoInteger(MQL_TRADE_ALLOWED))
      {
-      WriteResult(id, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "algorithmic trading disabled");
+      WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "algorithmic trading disabled");
       return;
      }
 
    if(action == "close_all")
      {
       int n = CloseAllOurPositions();
-      WriteResult(id, "filled", TRADE_RETCODE_DONE, 0, 0, 0.0, 0.0, 0.0, 0.0, digits,
+      WriteResult(id, action, sym, "filled", TRADE_RETCODE_DONE, 0, 0, 0.0, 0.0, 0.0, 0.0, digits,
                   "closed " + IntegerToString(n) + " position(s)");
       return;
      }
@@ -488,55 +523,55 @@ void ProcessCommandFile(string filename)
      {
       if(!IsSymbolAllowed(sym))
         {
-         WriteResult(id, "rejected", 0, 0, 0, 0.0, 0.0, 0.0, 0.0, digits, "symbol not allowed: " + sym);
+         WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, 0.0, 0.0, 0.0, digits, "symbol not allowed: " + sym);
          return;
         }
       int n = CloseAllOurPositions(sym);
-      WriteResult(id, "filled", TRADE_RETCODE_DONE, 0, 0, 0.0, 0.0, 0.0, 0.0, digits,
+      WriteResult(id, action, sym, "filled", TRADE_RETCODE_DONE, 0, 0, 0.0, 0.0, 0.0, 0.0, digits,
                   "closed " + IntegerToString(n) + " " + sym + " position(s)");
       return;
      }
 
    if(action != "open")
      {
-      WriteResult(id, "error", 0, 0, 0, 0.0, vol, sl, tp, digits, "unknown action: " + action);
+      WriteResult(id, action, sym, "error", 0, 0, 0, 0.0, vol, sl, tp, digits, "unknown action: " + action);
       return;
      }
 
    if(IsStopFilePresent())
      {
-      WriteResult(id, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "STOP file active");
+      WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "STOP file active");
       return;
      }
 
    int today_key = UtcDayKey(TimeGMT());
    if(g_loss_halted_day == today_key)
      {
-      WriteResult(id, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "daily loss limit reached");
+      WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "daily loss limit reached");
       return;
      }
 
    if(g_last_flat_day == today_key)
      {
-      WriteResult(id, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "past FlatTimeUTC");
+      WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "past FlatTimeUTC");
       return;
      }
 
    if(!IsSymbolAllowed(sym))
      {
-      WriteResult(id, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "symbol not allowed: " + sym);
+      WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "symbol not allowed: " + sym);
       return;
      }
 
    if(CountOurPositions() >= MaxPositions)
      {
-      WriteResult(id, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "MaxPositions reached");
+      WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "MaxPositions reached");
       return;
      }
 
    if(sl <= 0.0 || tp <= 0.0)
      {
-      WriteResult(id, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "both sl and tp are required");
+      WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "both sl and tp are required");
       return;
      }
 
@@ -548,14 +583,14 @@ void ProcessCommandFile(string filename)
    norm_vol = NormalizeDouble(norm_vol, 2);
    if(norm_vol < vmin || norm_vol > vmax || norm_vol > MaxVolume)
      {
-      WriteResult(id, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "volume outside limits");
+      WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, vol, sl, tp, digits, "volume outside limits");
       return;
      }
 
    MqlTick tick;
    if(!SymbolInfoTick(sym, tick))
      {
-      WriteResult(id, "error", 0, 0, 0, 0.0, norm_vol, sl, tp, digits, "no tick for " + sym);
+      WriteResult(id, action, sym, "error", 0, 0, 0, 0.0, norm_vol, sl, tp, digits, "no tick for " + sym);
       return;
      }
 
@@ -573,7 +608,7 @@ void ProcessCommandFile(string filename)
      {
       if(sl >= tick.ask - min_dist || tp <= tick.ask + min_dist)
         {
-         WriteResult(id, "rejected", 0, 0, 0, 0.0, norm_vol, sl, tp, digits, "invalid SL/TP side or stops level");
+         WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, norm_vol, sl, tp, digits, "invalid SL/TP side or stops level");
          return;
         }
       ok = g_trade.Buy(norm_vol, sym, 0.0, sl, tp, comment);
@@ -582,14 +617,14 @@ void ProcessCommandFile(string filename)
      {
       if(sl <= tick.bid + min_dist || tp >= tick.bid - min_dist)
         {
-         WriteResult(id, "rejected", 0, 0, 0, 0.0, norm_vol, sl, tp, digits, "invalid SL/TP side or stops level");
+         WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, norm_vol, sl, tp, digits, "invalid SL/TP side or stops level");
          return;
         }
       ok = g_trade.Sell(norm_vol, sym, 0.0, sl, tp, comment);
      }
    else
      {
-      WriteResult(id, "rejected", 0, 0, 0, 0.0, norm_vol, sl, tp, digits, "invalid side: " + side);
+      WriteResult(id, action, sym, "rejected", 0, 0, 0, 0.0, norm_vol, sl, tp, digits, "invalid side: " + side);
       return;
      }
 
@@ -608,12 +643,12 @@ void ProcessCommandFile(string filename)
          double dvol = HistoryDealGetDouble(deal, DEAL_VOLUME);
          if(dvol > 0.0) fvol = dvol;
         }
-      WriteResult(id, "filled", ret, ord, deal, fpx, fvol, sl, tp, digits, "ok");
+      WriteResult(id, action, sym, "filled", ret, ord, deal, fpx, fvol, sl, tp, digits, "ok");
      }
    else if(ret == TRADE_RETCODE_PLACED)
-      WriteResult(id, "placed", ret, ord, deal, fpx, fvol, sl, tp, digits, msg);
+      WriteResult(id, action, sym, "placed", ret, ord, deal, fpx, fvol, sl, tp, digits, msg);
    else
-      WriteResult(id, "rejected", ret, ord, deal, fpx, fvol, sl, tp, digits, msg);
+      WriteResult(id, action, sym, "rejected", ret, ord, deal, fpx, fvol, sl, tp, digits, msg);
   }
 
 //+------------------------------------------------------------------+
@@ -644,6 +679,7 @@ int OnInit()
      }
    FolderCreate(BridgeFolder, FILE_COMMON);
    FolderCreate(RelPath("inbox"), FILE_COMMON);
+   FolderCreate(RelPath("inbox\\bad"), FILE_COMMON);
    FolderCreate(RelPath("outbox"), FILE_COMMON);
 
    g_trade.SetExpertMagicNumber(MagicNumber);

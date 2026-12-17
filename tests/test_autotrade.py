@@ -59,11 +59,12 @@ class FakeEA:
             return None
         path = os.path.join(inbox, cmds[0])
         kv = {}
-        with open(path, encoding="ascii") as fh:
-            for line in fh:
-                if "=" in line:
-                    k, v = line.strip().split("=", 1)
-                    kv[k] = v
+        with open(path, "rb") as fh:
+            raw = fh.read().decode("ascii")
+        for line in raw.split("\r\n"):
+            if "=" in line:
+                k, v = line.strip().split("=", 1)
+                kv[k] = v
         os.remove(path)
         cid = kv["id"]
         res_lines = [
@@ -395,6 +396,73 @@ class AutotradeTests(unittest.TestCase):
             cfg = ticket.read_json(os.path.join(ws, "trader", "config.json"), "config")
             trades = journal.reconstruct_broker(state, cfg=cfg)
             self.assertEqual(len(trades), 1)
+
+    def test_cmd_and_stop_written_with_crlf_only(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            _seed_workspace(ws, bdir)
+            ea = FakeEA(bdir)
+            ea.write_status()
+
+            rc_stop, _, err_stop = _run_bridge(ws, ["stop"])
+            self.assertEqual(rc_stop, 0, err_stop)
+            with open(os.path.join(bdir, "STOP"), "rb") as fh:
+                stop_raw = fh.read()
+            self.assertIn(b"\r\n", stop_raw)
+            self.assertNotIn(b"\n", stop_raw.replace(b"\r\n", b""))
+
+            _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "close", "--all", "--timeout", "0.02", "--poll", "0.01"])
+            cmds = [f for f in os.listdir(os.path.join(bdir, "inbox")) if f.endswith(".cmd")]
+            self.assertEqual(len(cmds), 1)
+            with open(os.path.join(bdir, "inbox", cmds[0]), "rb") as fh:
+                cmd_raw = fh.read()
+            self.assertIn(b"\r\n", cmd_raw)
+            self.assertNotIn(b"\n", cmd_raw.replace(b"\r\n", b""))
+
+    def test_resolve_not_sent_allowed_and_refused(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            _seed_workspace(ws, bdir, symbol_map={"EURUSD": "EURUSDm"})
+            ea = FakeEA(bdir)
+            ea.write_status(quotes=(("EURUSDm", "1.09740", "1.09750", 10),))
+
+            # Timeout -> unknown at 08:20:02Z
+            rc, _, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "send", "--index", "1", "--timeout", "0.05", "--poll", "0.02"])
+            self.assertNotEqual(rc, 0)
+
+            # Older deal before created_utc does not block resolve
+            with open(os.path.join(bdir, "deals.txt"), "w", encoding="ascii", newline="\r\n") as fh:
+                fh.write("100,10,2026-11-26T08:19:59Z,EURUSDm,sell,0.01,1.09740,0.00,-0.07,0.00\n")
+
+            # Refused when status.txt shows an open position for EURUSD (mapped via EURUSDm)
+            ea.write_status(
+                positions=((99, "EURUSDm", "sell", "0.01", "1.09740", "1.09995", "1.09245", "0.00"),),
+                quotes=(("EURUSDm", "1.09740", "1.09750", 10),),
+            )
+            rc_pos, _, err_pos = _run_bridge(ws, ["--now", "2026-11-26T08:20:05Z", "resolve", "--index", "1", "--not-sent"])
+            self.assertNotEqual(rc_pos, 0)
+            self.assertIn("open EURUSD position", err_pos)
+
+            # Refused when deals.txt has a deal at or after created_utc
+            ea.write_status(quotes=(("EURUSDm", "1.09740", "1.09750", 10),))
+            with open(os.path.join(bdir, "deals.txt"), "a", encoding="ascii", newline="\r\n") as fh:
+                fh.write("101,11,2026-11-26T08:20:02Z,EURUSDm,sell,0.01,1.09742,0.00,-0.07,0.00\n")
+            rc_deal, _, err_deal = _run_bridge(ws, ["--now", "2026-11-26T08:20:05Z", "resolve", "--index", "1", "--not-sent"])
+            self.assertNotEqual(rc_deal, 0)
+            self.assertIn("deal #101", err_deal)
+
+            # Allowed when no open position and no deal at/after created_utc
+            with open(os.path.join(bdir, "deals.txt"), "w", encoding="ascii", newline="\r\n") as fh:
+                fh.write("100,10,2026-11-26T08:19:59Z,EURUSDm,sell,0.01,1.09740,0.00,-0.07,0.00\n")
+            rc_ok, out_ok, err_ok = _run_bridge(ws, ["--now", "2026-11-26T08:20:05Z", "resolve", "--index", "1", "--not-sent"])
+            self.assertEqual(rc_ok, 0, err_ok)
+            self.assertIn("not_sent", out_ok)
+
+            state = ticket.load_state(os.path.join(ws, "trader", "state", "broker.json"))
+            self.assertEqual(state["orders"][-1]["status"], "not_sent")
+            self.assertTrue(state["orders"][-1]["reason"])
+
+            # Second resolve refused because latest is already not_sent
+            rc_again, _, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:06Z", "resolve", "--index", "1", "--not-sent"])
+            self.assertNotEqual(rc_again, 0)
 
 
 if __name__ == "__main__":
