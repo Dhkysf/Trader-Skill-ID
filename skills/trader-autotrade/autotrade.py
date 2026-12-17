@@ -269,9 +269,24 @@ def _active_blackout(blackout_path, now_utc):
 
 
 def _unresolved_orders(state):
+    orders = (state or {}).get("orders", [])
+    resolved_cids = set()
+    resolved_fps = set()
+    for rec in orders:
+        if rec.get("status") in ("filled", "not_sent"):
+            if rec.get("command_id"):
+                resolved_cids.add(rec["command_id"])
+            elif rec.get("fingerprint"):
+                resolved_fps.add(rec["fingerprint"])
     bad = []
-    for rec in (state or {}).get("orders", []):
+    for rec in orders:
         if rec.get("status") in ("unknown", "placed", "filled_price_pending"):
+            cid = rec.get("command_id")
+            fp = rec.get("fingerprint")
+            if cid and cid in resolved_cids:
+                continue
+            if not cid and fp and fp in resolved_fps:
+                continue
             bad.append("%s(%s)" % (rec.get("symbol", "?"), rec.get("status")))
     return bad
 
@@ -314,11 +329,15 @@ def _closed_trades_stats(state, cfg, p, today_str, now_utc, usdidr=None):
                     pass
             break
 
-    done_today = 0
+    # Count unique entry trades today: closed round-trips opened today + any open/pending entry sends
+    closed_today = sum(1 for tr in trades if tr.get("open_date") == today_str)
+    seen_entries = set()
     for rec in (state or {}).get("orders", []):
         if ticket.rec_day(rec) == today_str and rec.get("status") in ("sent", "placed", "filled", "unknown", "filled_price_pending"):
             if rec.get("kind", "entry") != "exit":
-                done_today += 1
+                key = rec.get("command_id") or rec.get("fingerprint") or "%s:%s:%s" % (rec.get("symbol"), rec.get("side"), rec.get("at"))
+                seen_entries.add(key)
+    done_today = max(closed_today, len(seen_entries) if not closed_today else closed_today)
     return done_today, max(0.0, -realised_today), consec_losses, last_loss_utc
 
 
@@ -543,6 +562,7 @@ def run_cycle(
     work_dir=DEFAULT_WORK_DIR,
     offline_dir=None,
     usdidr=None,
+    log_late=True,
 ):
     """Run one evaluation cycle across enabled strategies. Returns list of logged events."""
     events = []
@@ -574,10 +594,17 @@ def run_cycle(
             raw_text, chart = chart_cache[sym]
 
             if not _has_closed_bar(chart, expected_bar_start_ts):
-                events.append(_log_event(
-                    log_path, now_utc, sname, "skip",
-                    "data late: expected 5m bar %d not yet in feed" % expected_bar_start_ts,
-                ))
+                if log_late:
+                    events.append(_log_event(
+                        log_path, now_utc, sname, "skip",
+                        "data late: expected 5m bar %d not yet in feed" % expected_bar_start_ts,
+                    ))
+                else:
+                    events.append({
+                        "time_utc": _fmt_utc(now_utc), "time_wib": _fmt_wib(now_utc),
+                        "strategy": sname, "decision": "skip",
+                        "reason": "data late: expected 5m bar %d not yet in feed" % expected_bar_start_ts,
+                    })
                 continue
 
             setup = str(strat.get("setup") or "orb").lower()
@@ -773,6 +800,7 @@ def cmd_run(a):
                     config_path=a.config, state_path=a.state, portfolio_path=a.portfolio,
                     prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
                     blackout_path=a.blackout, work_dir=a.work_dir,
+                    log_late=(offset + poll_sec > 60),
                 )
                 if not any(e.get("decision") == "skip" and str(e.get("reason", "")).startswith("data late:") for e in evs):
                     acted_bars.add(bar_start)
@@ -782,6 +810,123 @@ def cmd_run(a):
         return 0
     finally:
         release_lock(a.lock)
+
+
+def format_report(day_str, log_path=DEFAULT_LOG_PATH, state_path=DEFAULT_STATE_PATH, config_path=DEFAULT_CONFIG_PATH):
+    rows = []
+    if log_path and os.path.isfile(log_path):
+        with open(log_path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                wib_day = str(rec.get("time_wib") or "")[:10]
+                utc_day = str(rec.get("time_utc") or "")[:10]
+                if wib_day == day_str or utc_day == day_str:
+                    rows.append(rec)
+
+    counts = {}
+    for r in rows:
+        d = r.get("decision") or "unknown"
+        counts[d] = counts.get(d, 0) + 1
+    sent_count = counts.get("sent", 0) + counts.get("filled", 0)
+
+    cfg = ticket.read_json(config_path, "config", required=False) or {}
+    p = market.from_config(cfg) if cfg else market.load("fx")
+    state = ticket.load_state(state_path)
+    trades = journal.reconstruct_broker(state, cfg=cfg, p=p) if state.get("orders") else []
+    pnl_today = sum(float(tr.get("pnl") or 0.0) for tr in trades if tr.get("close_date") == day_str)
+    acct_ccy = market.account_currency(p, cfg) if market.is_fx(p) else (p.get("currency") or "IDR")
+
+    lines = [
+        "Autotrade Report (%s, times in WIB)" % day_str,
+        "  Decisions: %s" % (", ".join("%s=%d" % (k, counts[k]) for k in sorted(counts)) or "none"),
+        "  Trades sent: %d | Realised P&L: %s" % (sent_count, market.money(p, pnl_today, currency=acct_ccy)),
+        "  Last %d reasons:" % min(10, len(rows)),
+    ]
+    for r in rows[-10:]:
+        wib_t = str(r.get("time_wib") or "")[11:19] or "?"
+        lines.append("    %s WIB  %-18s  %-8s  %s" % (
+            wib_t, r.get("strategy", "?"), r.get("decision", "?"), r.get("reason", ""),
+        ))
+    return "\n".join(lines)
+
+
+def cmd_report(a):
+    day_str = a.date or _fmt_wib(_utc_now())[:10]
+    print(format_report(day_str, log_path=a.log, state_path=a.state, config_path=a.config))
+    return 0
+
+
+def replay_day(
+    offline_dir, day_str, bdir,
+    config_path=DEFAULT_CONFIG_PATH,
+    state_path=DEFAULT_STATE_PATH,
+    portfolio_path=DEFAULT_PORTFOLIO_PATH,
+    prices_path=DEFAULT_PRICES_PATH,
+    log_path=DEFAULT_LOG_PATH,
+    at_state_path=DEFAULT_AT_STATE_PATH,
+    blackout_path=DEFAULT_BLACKOUT_PATH,
+    work_dir=DEFAULT_WORK_DIR,
+    on_tick=None,
+):
+    cfg, p, at = load_and_validate_config(config_path)
+    day = datetime.date.fromisoformat(day_str)
+    strategies = [s for s in (at.get("strategies") or []) if s.get("enabled", True)]
+    if not strategies:
+        raise AutotradeError("no enabled strategies in %s" % config_path)
+
+    starts = []
+    for s in strategies:
+        sess = s.get("session")
+        if sess and p.get("orb_sessions"):
+            starts.append(market.orb_session_open(p, sess, day))
+    if starts:
+        start_local = min(starts)
+    else:
+        tw = market.trading_day_window(p, day)
+        start_local = tw[0][0] if tw else datetime.datetime.combine(day, datetime.time(0, 0))
+
+    after_str = cfg.get("no_entries_after") or (p.get("defaults") or {}).get("no_entries_after") or "16:30"
+    hm = bridge._parse_hhmm(after_str) or (16 * 60 + 30)
+    end_local = datetime.datetime.combine(day, datetime.time(hm // 60, hm % 60))
+
+    start_utc = market.local_to_utc(p, start_local)
+    end_utc = market.local_to_utc(p, end_local)
+
+    all_events = []
+    bar_close = start_utc + datetime.timedelta(minutes=5)
+    while bar_close <= end_utc:
+        now_utc = bar_close + datetime.timedelta(seconds=15)
+        bar_start_ts = int((bar_close - datetime.timedelta(minutes=5)).replace(tzinfo=datetime.timezone.utc).timestamp())
+        if on_tick is not None:
+            on_tick(now_utc)
+        evs = run_cycle(
+            cfg, p, at, bdir, now_utc, bar_start_ts,
+            config_path=config_path, state_path=state_path, portfolio_path=portfolio_path,
+            prices_path=prices_path, log_path=log_path, at_state_path=at_state_path,
+            blackout_path=blackout_path, work_dir=work_dir, offline_dir=offline_dir,
+        )
+        all_events.extend(evs)
+        bar_close += datetime.timedelta(minutes=5)
+    return all_events
+
+
+def cmd_replay(a):
+    cfg, _, _ = load_and_validate_config(a.config)
+    bdir = bridge._resolve_bridge_dir(a.bridge_dir, cfg)
+    evs = replay_day(
+        a.offline, a.date, bdir,
+        config_path=a.config, state_path=a.state, portfolio_path=a.portfolio,
+        prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
+        blackout_path=a.blackout, work_dir=a.work_dir,
+    )
+    print("Replay %s complete: %d events logged to %s." % (a.date, len(evs), a.log))
+    return 0
 
 
 def main(argv=None):
@@ -801,6 +946,27 @@ def main(argv=None):
     p_run.add_argument("--blackout", default=DEFAULT_BLACKOUT_PATH)
     p_run.add_argument("--work-dir", default=DEFAULT_WORK_DIR)
     p_run.set_defaults(func=cmd_run)
+
+    p_rep = sub.add_parser("report", help="Show today's autotrade decisions and P&L in WIB")
+    p_rep.add_argument("--date", default=None, help="YYYY-MM-DD (default: today WIB)")
+    p_rep.add_argument("--log", default=DEFAULT_LOG_PATH)
+    p_rep.add_argument("--state", default=DEFAULT_STATE_PATH)
+    p_rep.add_argument("--config", default=DEFAULT_CONFIG_PATH)
+    p_rep.set_defaults(func=cmd_report)
+
+    p_rpl = sub.add_parser("replay", help="Replay one past day offline against a bridge folder")
+    p_rpl.add_argument("--offline", required=True, help="Folder with offline 5m fixtures")
+    p_rpl.add_argument("--date", required=True, help="YYYY-MM-DD")
+    p_rpl.add_argument("--bridge-dir", required=True)
+    p_rpl.add_argument("--config", default=DEFAULT_CONFIG_PATH)
+    p_rpl.add_argument("--state", default=DEFAULT_STATE_PATH)
+    p_rpl.add_argument("--portfolio", default=DEFAULT_PORTFOLIO_PATH)
+    p_rpl.add_argument("--prices", default=DEFAULT_PRICES_PATH)
+    p_rpl.add_argument("--log", default=DEFAULT_LOG_PATH)
+    p_rpl.add_argument("--at-state", default=DEFAULT_AT_STATE_PATH)
+    p_rpl.add_argument("--blackout", default=DEFAULT_BLACKOUT_PATH)
+    p_rpl.add_argument("--work-dir", default=DEFAULT_WORK_DIR)
+    p_rpl.set_defaults(func=cmd_replay)
 
     a = ap.parse_args(argv)
     try:
