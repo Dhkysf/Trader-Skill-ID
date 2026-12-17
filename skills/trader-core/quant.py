@@ -230,9 +230,9 @@ def historical_var_es(xs, confidence=0.95):
     hi = int(math.ceil(pos))
     frac = pos - lo
     val = s[lo] + frac * (s[hi] - s[lo])
-    var = -val
+    var = max(0.0, -val)
     tail = [x for x in s if x <= val] or [s[0]]
-    es = -statistics.mean(tail)
+    es = max(0.0, -statistics.mean(tail))
     return var, es
 
 

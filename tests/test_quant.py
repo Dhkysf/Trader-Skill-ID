@@ -76,6 +76,9 @@ class QuantGoldenTest(unittest.TestCase):
         m_norm = quant.min_trl(0.5, skew=0.0, kurtosis=3.0)
         self.assertAlmostEqual(m_fb, m_norm, places=9)
 
+        # Positive-only series clamps historical VaR/ES at 0 (never negative)
+        self.assertEqual(quant.historical_var_es([0.028]), (0.0, 0.0))
+
 
 if __name__ == "__main__":
     unittest.main()

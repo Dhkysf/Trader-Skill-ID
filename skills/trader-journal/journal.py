@@ -295,11 +295,12 @@ def analyze(trades, trials=1):
         kelly_half = (0.5 * kelly_full) if kelly_full is not None else None
 
     gate = min(p_psr, p_dsr) if (trials > 1 and p_psr is not None and p_dsr is not None) else p_psr
-    if (p_psr is not None and p_psr >= 0.975
+    if (n >= 10 and losses
+            and p_psr is not None and p_psr >= 0.975
             and (trials <= 1 or (p_dsr is not None and p_dsr >= 0.975))
             and n >= 60 and m_trl is not None and m_trl <= n):
         verdict = "edge looks real"
-    elif gate is not None and gate >= 0.80:
+    elif n >= 10 and losses and gate is not None and gate >= 0.80:
         verdict = "promising but unproven"
     else:
         verdict = "no evidence of edge"
@@ -351,34 +352,41 @@ def format_report(res, p=None, cfg=None):
         return "\n".join(lines)
 
     pf_s = ("%.2f" % res["profit_factor"]) if res["profit_factor"] is not None else "n/a (no losses)"
-    sr_s = ("%.3f (t=%.2f)" % (res["sharpe"], res["t_stat"])) if res["sharpe"] is not None else "n/a"
-    lines.append("  Win rate: %.1f %% | Avg R (expectancy): %+.3f R | Profit factor: %s | Sharpe/trade: %s" % (
-        res["win_rate"] * 100.0, res["avg_r"], pf_s, sr_s))
-
-    if res["psr"] is not None:
-        lines.append("  PSR (chance the edge is above zero): %.1f %% (need 97.5 %%)" % (res["psr"] * 100.0))
-    if res["trials"] > 1 and res["dsr"] is not None:
-        lines.append("  DSR (%d trials, max noise SR %.3f): %.1f %% (need 97.5 %%)" % (
-            res["trials"], res["expected_max_sharpe"], res["dsr"] * 100.0))
-    if res["trials"] > 1:
-        if res["min_trl"] is not None:
-            lines.append("  MinTRL (95 %%, vs luck benchmark of %d trials): about %.0f trades needed, you have %d" % (
-                res["trials"], res["min_trl"], n))
-        else:
-            lines.append("  MinTRL (95 %%, vs luck benchmark of %d trials): the Sharpe is not above the luck benchmark of %d trials, so no number of trades proves an edge" % (
-                res["trials"], res["trials"]))
-    elif res["min_trl"] is not None:
-        lines.append("  MinTRL (95 %%): about %.0f trades needed, you have %d" % (res["min_trl"], n))
+    small_sample = (n < 10 or res["profit_factor"] is None)
+    if small_sample:
+        lines.append("  Win rate: %.1f %% | Avg R (expectancy): %+.3f R | Profit factor: %s" % (
+            res["win_rate"] * 100.0, res["avg_r"], pf_s))
+        lines.append("  Too few trades for edge statistics (%d closed, need 10 with at least one loss)" % n)
     else:
-        lines.append("  MinTRL (95 %%): average R is not above zero, so no number of trades proves an edge")
+        sr_s = ("%.3f (t=%.2f)" % (res["sharpe"], res["t_stat"])) if res["sharpe"] is not None else "n/a"
+        lines.append("  Win rate: %.1f %% | Avg R (expectancy): %+.3f R | Profit factor: %s | Sharpe/trade: %s" % (
+            res["win_rate"] * 100.0, res["avg_r"], pf_s, sr_s))
+
+        if res["psr"] is not None:
+            lines.append("  PSR (chance the edge is above zero): %.1f %% (need 97.5 %%)" % (res["psr"] * 100.0))
+        if res["trials"] > 1 and res["dsr"] is not None:
+            lines.append("  DSR (%d trials, max noise SR %.3f): %.1f %% (need 97.5 %%)" % (
+                res["trials"], res["expected_max_sharpe"], res["dsr"] * 100.0))
+        if res["trials"] > 1:
+            if res["min_trl"] is not None:
+                lines.append("  MinTRL (95 %%, vs luck benchmark of %d trials): about %.0f trades needed, you have %d" % (
+                    res["trials"], res["min_trl"], n))
+            else:
+                lines.append("  MinTRL (95 %%, vs luck benchmark of %d trials): the Sharpe is not above the luck benchmark of %d trials, so no number of trades proves an edge" % (
+                    res["trials"], res["trials"]))
+        elif res["min_trl"] is not None:
+            lines.append("  MinTRL (95 %%): about %.0f trades needed, you have %d" % (res["min_trl"], n))
+        else:
+            lines.append("  MinTRL (95 %): average R is not above zero, so no number of trades proves an edge")
 
     mdd_m = (" | %s" % market.money(prof, res["max_drawdown_money"], currency=acct_ccy)) if res["max_drawdown_money"] is not None else ""
     lines.append("  Max drawdown: %.2f R%s (%.2f %% at 1 %% risk) | Longest losing streak: %d" % (
         res["max_drawdown_r"], mdd_m, res["max_drawdown_equity_1pct"] * 100.0, res["longest_losing_streak"]))
-    lines.append("  Historical VaR 95 %% per trade: %.2f R (ES %.2f R)" % (res["var_95_r"], res["es_95_r"]))
-    if res["kelly_full"] is not None:
-        lines.append("  Kelly per trade: full %.1f %% / half %.1f %% of account" % (
-            res["kelly_full"] * 100.0, res["kelly_half"] * 100.0))
+    if not small_sample:
+        lines.append("  Historical VaR 95 %% per trade: %.2f R (ES %.2f R)" % (res["var_95_r"], res["es_95_r"]))
+        if res["kelly_full"] is not None:
+            lines.append("  Kelly per trade: full %.1f %% / half %.1f %% of account" % (
+                res["kelly_full"] * 100.0, res["kelly_half"] * 100.0))
     lines.append("Verdict: %s." % res["verdict"])
     lines.append("Educational, not financial advice.")
     return "\n".join(lines)

@@ -286,6 +286,38 @@ class JournalTest(unittest.TestCase):
             journal.format_report(res_low),
         )
 
+    def test_small_sample_and_no_double_percent(self):
+        # 1 winning trade: Too few trades line, no Sharpe/PSR/MinTRL/Kelly/VaR, no %%
+        res_one = journal.analyze([{"r": 0.028}], trials=1)
+        self.assertEqual(res_one["verdict"], "no evidence of edge")
+        self.assertEqual(res_one["var_95_r"], 0.0)
+        self.assertEqual(res_one["es_95_r"], 0.0)
+        txt_one = journal.format_report(res_one)
+        self.assertIn("Too few trades for edge statistics (1 closed, need 10 with at least one loss)", txt_one)
+        self.assertIn("Win rate:", txt_one)
+        self.assertIn("Avg R", txt_one)
+        self.assertIn("Profit factor:", txt_one)
+        self.assertIn("Max drawdown:", txt_one)
+        self.assertIn("Longest losing streak:", txt_one)
+        self.assertIn("Verdict: no evidence of edge.", txt_one)
+        for absent in ("Sharpe", "PSR", "MinTRL", "Kelly", "VaR", "%%"):
+            self.assertNotIn(absent, txt_one)
+
+        # 10 winning trades with 0 losses: still small-sample, clamped VaR, no Kelly/VaR
+        res_ten_wins = journal.analyze([{"r": 1.0}] * 10, trials=1)
+        self.assertEqual(res_ten_wins["verdict"], "no evidence of edge")
+        self.assertEqual(res_ten_wins["var_95_r"], 0.0)
+        txt_ten = journal.format_report(res_ten_wins)
+        self.assertIn("Too few trades for edge statistics (10 closed, need 10 with at least one loss)", txt_ten)
+        for absent in ("Kelly", "VaR", "%%"):
+            self.assertNotIn(absent, txt_ten)
+
+        # >= 10 trades with negative avg R: hits MinTRL line without %%
+        res_neg = journal.analyze([{"r": -1.0}] * 10, trials=1)
+        txt_neg = journal.format_report(res_neg)
+        self.assertIn("MinTRL (95 %): average R is not above zero", txt_neg)
+        self.assertNotIn("%%", txt_neg)
+
 
 if __name__ == "__main__":
     unittest.main()
