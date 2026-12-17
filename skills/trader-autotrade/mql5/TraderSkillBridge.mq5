@@ -120,6 +120,22 @@ void ArrayAppendUnique(string &arr[], string val)
    arr[n] = val;
   }
 
+void SortStrings(string &arr[])
+  {
+   int n = ArraySize(arr);
+   for(int i = 1; i < n; i++)
+     {
+      string key = arr[i];
+      int j = i - 1;
+      while(j >= 0 && StringCompare(arr[j], key) > 0)
+        {
+         arr[j + 1] = arr[j];
+         j--;
+        }
+      arr[j + 1] = key;
+     }
+  }
+
 void ParseAllowedSymbols()
   {
    string raw[];
@@ -697,7 +713,7 @@ void OnTimer()
       FileFindClose(search);
      }
    int ncmd = ArraySize(cmds);
-   if(ncmd > 1) ArraySort(cmds);
+   if(ncmd > 1) SortStrings(cmds);
    for(int i = 0; i < ncmd; i++)
       ProcessCommandFile(cmds[i]);
 
