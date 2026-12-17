@@ -1114,6 +1114,68 @@ class AutotradeRunnerTests(unittest.TestCase):
             self.assertIn("dry_run=1", out)
             self.assertIn("15:20:15 WIB", out)
 
+    def test_cli_replay_self_contained_dry_run_and_refuses_real_mt5_dir(self):
+        import subprocess
+        import sys
+        script = os.path.join(ROOT, "skills", "trader-autotrade", "autotrade.py")
+        fx_dir = os.path.join(ROOT, "tests", "fixtures", "fx")
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, _ = self._seed_at_ws(ws, bdir, mode="demo")
+            log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
+            state_path = os.path.join(ws, "trader", "state", "broker.json")
+            res = subprocess.run(
+                [
+                    sys.executable, script, "replay",
+                    "--offline", fx_dir, "--date", "2026-11-26", "--bridge-dir", bdir,
+                    "--config", cpath, "--state", state_path,
+                    "--portfolio", os.path.join(ws, "trader", "portfolio.json"),
+                    "--prices", os.path.join(ws, "trader", "prices.json"),
+                    "--log", log_path,
+                    "--at-state", os.path.join(ws, "trader", "state", "autotrade_state.json"),
+                    "--blackout", os.path.join(ws, "trader", "state", "blackout.json"),
+                    "--work-dir", os.path.join(ws, "trader", "autotrade"),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("dry_run=1", res.stdout)
+            self.assertIn("stop=or-high", res.stdout)
+            self.assertEqual(os.listdir(os.path.join(bdir, "inbox")), [])
+            self.assertFalse(os.path.exists(state_path))
+
+            real_mt5 = os.path.join(ws, "MetaQuotes", "Terminal", "Common", "Files", "TraderSkillID")
+            res_bad = subprocess.run(
+                [
+                    sys.executable, script, "replay",
+                    "--offline", fx_dir, "--date", "2026-11-26", "--bridge-dir", real_mt5,
+                    "--config", cpath,
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res_bad.returncode, 0)
+            self.assertIn("refuses", res_bad.stderr)
+
+    def test_cli_replay_simulate_fills_journals_trade(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, cfg = self._seed_at_ws(ws, bdir, mode="dry_run")
+            log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
+            state_path = os.path.join(ws, "trader", "state", "broker.json")
+            pf_path = os.path.join(ws, "trader", "portfolio.json")
+            evs = autotrade.replay_day(
+                os.path.join(ROOT, "tests", "fixtures", "fx"), "2026-11-26", bdir,
+                config_path=cpath, state_path=state_path, portfolio_path=pf_path,
+                prices_path=os.path.join(ws, "trader", "prices.json"),
+                log_path=log_path,
+                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
+                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
+                work_dir=os.path.join(ws, "trader", "autotrade"),
+                simulate_fills=True,
+            )
+            filled = [e for e in evs if e.get("decision") == "filled"]
+            self.assertEqual(len(filled), 1)
+            trades = journal.reconstruct_broker(ticket.load_state(state_path), cfg=cfg, p=market.load("fx"))
+            self.assertEqual(len(trades), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

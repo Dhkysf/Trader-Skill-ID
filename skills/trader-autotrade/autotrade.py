@@ -5,6 +5,7 @@ Not financial advice. Demo accounts only; never places live orders.
 """
 
 import argparse
+import bisect
 import ctypes
 import datetime
 import gzip
@@ -400,22 +401,69 @@ def check_global_gates(cfg, p, at, bdir, state, now_utc, today_str, blackout_pat
 
 # ---------------------------------------------------------------- chart & session helpers
 
-def _slice_chart_to_now(raw_text, now_utc):
-    """Filter Yahoo chart JSON bars to <= now_utc (for offline/replay no-lookahead)."""
-    doc = json.loads(raw_text)
-    res = doc["chart"]["result"][0]
+_OFFLINE_CACHE = {}
+
+
+def _find_offline_path(offline_dir, sym, p):
+    cand = None
+    if os.path.isdir(offline_dir):
+        for fn in sorted(os.listdir(offline_dir)):
+            if fn.upper().startswith(sym.upper()) and (fn.endswith(".json") or fn.endswith(".json.gz")):
+                cand = os.path.join(offline_dir, fn)
+                break
+    return cand
+
+
+def _load_offline_cached(offline_dir, sym, p):
+    """Load, parse, and cache an offline fixture file for fast no-lookahead slicing."""
+    path = None
+    try:
+        raw = timemachine.read_offline(offline_dir, sym, p=p)
+    except timemachine.TMError:
+        path = _find_offline_path(offline_dir, sym, p)
+        if not path:
+            raise AutotradeError("no offline fixture for %s in %s" % (sym, offline_dir))
+        key = ("path", os.path.abspath(path), os.path.getmtime(path), os.path.getsize(path))
+        if key in _OFFLINE_CACHE:
+            return _OFFLINE_CACHE[key]
+        if path.endswith(".gz"):
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                raw = fh.read()
+        else:
+            with open(path, encoding="utf-8") as fh:
+                raw = fh.read()
+    else:
+        key = ("tm", os.path.abspath(offline_dir), sym, len(raw))
+        if key in _OFFLINE_CACHE:
+            return _OFFLINE_CACHE[key]
+    doc = json.loads(raw)
+    full_chart = entry.parse_chart(raw, sym, p=p)
+    close_ts = [int(b["t"]) + 300 for b in full_chart.get("bars", [])]
+    val = (doc, full_chart, close_ts)
+    _OFFLINE_CACHE[key] = val
+    return val
+
+
+def _slice_chart_doc(doc, now_utc):
+    """Return JSON string of `doc` filtered to bars closed by `now_utc`."""
+    res = dict(doc["chart"]["result"][0])
     ts_list = res.get("timestamp") or []
     now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
-    # Bar at timestamp t closes at t + 300; only include bars that have closed by now_utc
     keep_idx = [i for i, t in enumerate(ts_list) if int(t) + 300 <= now_ts]
     res["timestamp"] = [ts_list[i] for i in keep_idx]
     ind = (res.get("indicators") or {}).get("quote") or []
     if ind:
-        q = ind[0]
+        q = dict(ind[0])
         for k in ("open", "high", "low", "close", "volume"):
             if k in q and isinstance(q[k], list):
                 q[k] = [q[k][i] for i in keep_idx]
-    return json.dumps(doc)
+        res["indicators"] = {"quote": [q]}
+    return json.dumps({"chart": {"result": [res]}})
+
+
+def _slice_chart_to_now(raw_text, now_utc):
+    """Filter Yahoo chart JSON bars to <= now_utc (for offline/replay no-lookahead)."""
+    return _slice_chart_doc(json.loads(raw_text), now_utc)
 
 
 def _fetch_chart_raw(sym, p, offline_dir=None, now_utc=None):
@@ -588,10 +636,22 @@ def run_cycle(
 
             sym = market.base_symbol(p, strat["symbol"])
             if sym not in chart_cache:
-                raw_text = _fetch_chart_raw(sym, p, offline_dir=offline_dir, now_utc=now_utc if offline_dir else None)
-                chart = entry.parse_chart(raw_text, sym, p=p)
-                chart_cache[sym] = (raw_text, chart)
-            raw_text, chart = chart_cache[sym]
+                if offline_dir:
+                    doc, full_chart, close_ts = _load_offline_cached(offline_dir, sym, p)
+                    if now_utc is not None:
+                        now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+                        cut = bisect.bisect_right(close_ts, now_ts)
+                        chart = dict(full_chart, bars=full_chart["bars"][:cut])
+                        raw_text = None
+                    else:
+                        chart = full_chart
+                        raw_text = None
+                    chart_cache[sym] = (raw_text, chart, doc)
+                else:
+                    raw_text = _fetch_chart_raw(sym, p)
+                    chart = entry.parse_chart(raw_text, sym, p=p)
+                    chart_cache[sym] = (raw_text, chart, None)
+            raw_text, chart, doc = chart_cache[sym]
 
             if not _has_closed_bar(chart, expected_bar_start_ts):
                 if log_late:
@@ -667,6 +727,8 @@ def run_cycle(
             plan, _ = exit_mod.build_plan(exit_args, now_utc)
             ticket.write_json(plan_path, plan)
 
+            if raw_text is None:
+                raw_text = _slice_chart_doc(doc, now_utc) if (doc is not None and now_utc is not None) else json.dumps(doc)
             tm_doc = timemachine.time_machine(raw_text, plan, now_utc, replays=2000, seed=19, p=p)
             ok_edge, edge_why, edge_metrics = evaluate_edge_gate(tm_doc, edge_cfg)
             if not ok_edge:
@@ -862,6 +924,176 @@ def cmd_report(a):
     return 0
 
 
+def _refuse_real_mt5_dir(bdir):
+    norm = os.path.normcase(os.path.abspath(bdir)).replace("\\", "/")
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        real_mt5 = os.path.normcase(
+            os.path.abspath(os.path.join(appdata, "MetaQuotes", "Terminal", "Common", "Files", "TraderSkillID"))
+        ).replace("\\", "/")
+        if norm == real_mt5 or norm.startswith(real_mt5 + "/"):
+            raise AutotradeError("replay refuses to use the real MT5 Common\\Files\\TraderSkillID folder: %s" % bdir)
+    if "/common/files/traderskillid" in norm:
+        raise AutotradeError("replay refuses to use the real MT5 Common\\Files\\TraderSkillID folder: %s" % bdir)
+
+
+class _SimReplayEA:
+    """Self-contained simulated EA for offline replay (status.txt + optional bar-based fills)."""
+
+    def __init__(self, bdir, cfg, p, offline_dir, strategies, simulate_fills=False):
+        self.bdir = bdir
+        self.cfg = cfg
+        self.p = p
+        self.offline_dir = offline_dir
+        self.simulate_fills = simulate_fills
+        self.positions = []
+        self._next_ticket = 9001
+        self._next_deal = 8001
+        os.makedirs(os.path.join(bdir, "inbox"), exist_ok=True)
+        os.makedirs(os.path.join(bdir, "outbox"), exist_ok=True)
+        self._charts = {}
+        for s in strategies:
+            sym = market.base_symbol(p, s["symbol"])
+            if sym not in self._charts:
+                _, full_chart, close_ts = _load_offline_cached(offline_dir, sym, p)
+                self._charts[sym] = (full_chart["bars"], close_ts)
+
+    def _latest_bar(self, sym, now_utc):
+        bars, close_ts = self._charts.get(sym, ([], []))
+        if not bars:
+            return None, None
+        now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+        idx = bisect.bisect_right(close_ts, now_ts) - 1
+        if idx < 0:
+            return None, None
+        return bars[idx], idx
+
+    def _quotes_lines(self, now_utc):
+        lines = []
+        for sym in sorted(self._charts):
+            bar, _ = self._latest_bar(sym, now_utc)
+            if not bar:
+                continue
+            mid = float(bar["c"])
+            pip = float(market.pip_size(self.p, sym))
+            sp_pips = float(market.spread_pips(self.p, sym, cfg=self.cfg))
+            half = 0.5 * sp_pips * pip
+            dec = market.price_decimals(self.p, symbol=sym)
+            fmt = "%." + str(dec) + "f"
+            bsym = bridge.to_broker_symbol(self.cfg, sym)
+            lines.append("quote=%s,%s,%s,%d" % (bsym, fmt % (mid - half), fmt % (mid + half), int(round(sp_pips * 10))))
+        return lines
+
+    def write_status(self, now_utc):
+        flat_utc, _ = bridge.profile_flat_utc(now_utc, self.cfg, self.p)
+        lines = [
+            "time_utc=%s" % _fmt_utc(now_utc),
+            "login=12345678",
+            "server=MetaQuotes-Demo",
+            "trade_mode=demo",
+            "balance=10000.00",
+            "equity=10000.00",
+            "currency=USD",
+            "terminal_trade_allowed=1",
+            "ea_trade_allowed=1",
+            "stopped=0",
+            "flat_time_utc=%s" % flat_utc.strftime("%H:%M"),
+            "server_offset_sec=7200",
+        ]
+        for pos in self.positions:
+            lines.append("position=%s,%s,%s,%s,%s,%s,%s,0.00" % (
+                pos["ticket"], pos["bsym"], pos["side"], pos["volume"],
+                pos["open_price"], pos["sl"], pos["tp"],
+            ))
+        lines.extend(self._quotes_lines(now_utc))
+        bridge._atomic_write_text(os.path.join(self.bdir, "status.txt"), "\n".join(lines) + "\n")
+
+    def _fill_price(self, sym, now_utc):
+        bars, _ = self._charts.get(sym, ([], []))
+        bar, idx = self._latest_bar(sym, now_utc)
+        if idx is not None and idx + 1 < len(bars):
+            return float(bars[idx + 1]["o"])
+        return float(bar["c"]) if bar else 0.0
+
+    def answer_cmd(self, cmd_id, now_utc):
+        cmd_path = os.path.join(self.bdir, "inbox", "%s.txt" % cmd_id)
+        if not os.path.isfile(cmd_path):
+            return None
+        kv, _, _ = bridge._read_kv_file(cmd_path)
+        os.remove(cmd_path)
+        bsym = kv.get("symbol", "")
+        sym = bridge.to_pack_symbol(self.cfg, self.p, bsym)
+        side = kv.get("side", "buy")
+        vol = kv.get("volume", "0.01")
+        sl = kv.get("sl", "0")
+        tp = kv.get("tp", "0")
+        px = self._fill_price(sym, now_utc)
+        dec = market.price_decimals(self.p, symbol=sym)
+        px_s = ("%." + str(dec) + "f") % px
+        t_id = self._next_ticket
+        d_id = self._next_deal
+        self._next_ticket += 1
+        self._next_deal += 1
+        self.positions.append({
+            "ticket": t_id, "sym": sym, "bsym": bsym, "side": side,
+            "volume": vol, "open_price": px_s, "sl": float(sl or 0), "tp": float(tp or 0),
+        })
+        res = [
+            "id=%s" % cmd_id, "status=filled", "retcode=10009",
+            "ticket=%d" % t_id, "deal_ticket=%d" % d_id,
+            "price=%s" % px_s, "volume=%s" % vol, "sl=%s" % sl, "tp=%s" % tp,
+            "time_utc=%s" % _fmt_utc(now_utc), "message=sim_fill",
+        ]
+        bridge._atomic_write_text(os.path.join(self.bdir, "outbox", "%s.txt" % cmd_id), "\n".join(res) + "\n")
+        return bridge._read_kv_file(os.path.join(self.bdir, "outbox", "%s.txt" % cmd_id))[0]
+
+    def _append_close_deal(self, pos, close_px, now_utc):
+        d_id = self._next_deal
+        self._next_deal += 1
+        close_side = "sell" if pos["side"] == "buy" else "buy"
+        dec = market.price_decimals(self.p, symbol=pos["sym"])
+        px_s = ("%." + str(dec) + "f") % close_px
+        row = "%d,%d,%s,%s,%s,%s,%s,0.00,0.00,0.00\r\n" % (
+            d_id, pos["ticket"], _fmt_utc(now_utc), pos["bsym"], close_side, pos["volume"], px_s,
+        )
+        deals_path = os.path.join(self.bdir, "deals.txt")
+        with open(deals_path, "a", encoding="ascii", newline="") as fh:
+            fh.write(row)
+
+    def check_exits(self, now_utc, force_flat=False):
+        if not self.positions:
+            return False
+        closed_any = False
+        kept = []
+        for pos in self.positions:
+            bar, _ = self._latest_bar(pos["sym"], now_utc)
+            if not bar:
+                kept.append(pos)
+                continue
+            lo, hi, cl = float(bar["l"]), float(bar["h"]), float(bar["c"])
+            sl, tp = pos["sl"], pos["tp"]
+            hit_px = None
+            if pos["side"] == "buy":
+                if sl > 0 and lo <= sl:
+                    hit_px = sl
+                elif tp > 0 and hi >= tp:
+                    hit_px = tp
+            else:
+                if sl > 0 and hi >= sl:
+                    hit_px = sl
+                elif tp > 0 and lo <= tp:
+                    hit_px = tp
+            if hit_px is None and force_flat:
+                hit_px = cl
+            if hit_px is not None:
+                self._append_close_deal(pos, hit_px, now_utc)
+                closed_any = True
+            else:
+                kept.append(pos)
+        self.positions = kept
+        return closed_any
+
+
 def replay_day(
     offline_dir, day_str, bdir,
     config_path=DEFAULT_CONFIG_PATH,
@@ -873,12 +1105,19 @@ def replay_day(
     blackout_path=DEFAULT_BLACKOUT_PATH,
     work_dir=DEFAULT_WORK_DIR,
     on_tick=None,
+    simulate_fills=False,
 ):
+    _refuse_real_mt5_dir(bdir)
     cfg, p, at = load_and_validate_config(config_path)
     day = datetime.date.fromisoformat(day_str)
     strategies = [s for s in (at.get("strategies") or []) if s.get("enabled", True)]
     if not strategies:
         raise AutotradeError("no enabled strategies in %s" % config_path)
+
+    sim_ea = None
+    if on_tick is None:
+        at = dict(at, mode="demo" if simulate_fills else "dry_run")
+        sim_ea = _SimReplayEA(bdir, cfg, p, offline_dir, strategies, simulate_fills=simulate_fills)
 
     starts = []
     for s in strategies:
@@ -900,19 +1139,49 @@ def replay_day(
 
     all_events = []
     bar_close = start_utc + datetime.timedelta(minutes=5)
-    while bar_close <= end_utc:
-        now_utc = bar_close + datetime.timedelta(seconds=15)
-        bar_start_ts = int((bar_close - datetime.timedelta(minutes=5)).replace(tzinfo=datetime.timezone.utc).timestamp())
-        if on_tick is not None:
-            on_tick(now_utc)
-        evs = run_cycle(
-            cfg, p, at, bdir, now_utc, bar_start_ts,
-            config_path=config_path, state_path=state_path, portfolio_path=portfolio_path,
-            prices_path=prices_path, log_path=log_path, at_state_path=at_state_path,
-            blackout_path=blackout_path, work_dir=work_dir, offline_dir=offline_dir,
-        )
-        all_events.extend(evs)
-        bar_close += datetime.timedelta(minutes=5)
+    orig_wait = bridge._wait_for_result
+    cur_now = [start_utc]
+    if sim_ea is not None and simulate_fills:
+        def _sim_wait(bridge_dir, cmd_id, timeout=15.0, poll=0.2):
+            return sim_ea.answer_cmd(cmd_id, cur_now[0])
+        bridge._wait_for_result = _sim_wait
+
+    try:
+        while bar_close <= end_utc:
+            now_utc = bar_close + datetime.timedelta(seconds=15)
+            cur_now[0] = now_utc
+            bar_start_ts = int((bar_close - datetime.timedelta(minutes=5)).replace(tzinfo=datetime.timezone.utc).timestamp())
+            if sim_ea is not None:
+                if simulate_fills and sim_ea.check_exits(now_utc):
+                    bridge.cmd_sync(argparse.Namespace(
+                        config=config_path, bridge_dir=bdir, now=_fmt_utc(now_utc),
+                        state=state_path, portfolio=portfolio_path,
+                    ))
+                sim_ea.write_status(now_utc)
+            elif on_tick is not None:
+                on_tick(now_utc)
+            evs = run_cycle(
+                cfg, p, at, bdir, now_utc, bar_start_ts,
+                config_path=config_path, state_path=state_path, portfolio_path=portfolio_path,
+                prices_path=prices_path, log_path=log_path, at_state_path=at_state_path,
+                blackout_path=blackout_path, work_dir=work_dir, offline_dir=offline_dir,
+            )
+            all_events.extend(evs)
+            bar_close += datetime.timedelta(minutes=5)
+
+        if sim_ea is not None and simulate_fills and sim_ea.positions:
+            flat_utc, _ = bridge.profile_flat_utc(end_utc, cfg, p)
+            while bar_close <= flat_utc and sim_ea.positions:
+                now_utc = bar_close + datetime.timedelta(seconds=15)
+                is_last = (bar_close + datetime.timedelta(minutes=5)) > flat_utc
+                if sim_ea.check_exits(now_utc, force_flat=is_last):
+                    bridge.cmd_sync(argparse.Namespace(
+                        config=config_path, bridge_dir=bdir, now=_fmt_utc(now_utc),
+                        state=state_path, portfolio=portfolio_path,
+                    ))
+                bar_close += datetime.timedelta(minutes=5)
+    finally:
+        bridge._wait_for_result = orig_wait
     return all_events
 
 
@@ -924,8 +1193,18 @@ def cmd_replay(a):
         config_path=a.config, state_path=a.state, portfolio_path=a.portfolio,
         prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
         blackout_path=a.blackout, work_dir=a.work_dir,
+        simulate_fills=a.simulate_fills,
     )
-    print("Replay %s complete: %d events logged to %s." % (a.date, len(evs), a.log))
+    for e in evs:
+        if e.get("decision") != "skip":
+            print("%s WIB  %-18s  %-8s  %s" % (
+                str(e.get("time_wib") or "")[11:19] or "?",
+                e.get("strategy", "?"), e.get("decision", "?"), e.get("reason", ""),
+            ))
+    counts = {k: sum(1 for e in evs if e.get("decision") == k) for k in ("dry_run", "refused", "sent", "filled")}
+    print("Replay %s complete: dry_run=%d refused=%d sent=%d filled=%d (log: %s)" % (
+        a.date, counts["dry_run"], counts["refused"], counts["sent"], counts["filled"], a.log,
+    ))
     return 0
 
 
@@ -966,6 +1245,7 @@ def main(argv=None):
     p_rpl.add_argument("--at-state", default=DEFAULT_AT_STATE_PATH)
     p_rpl.add_argument("--blackout", default=DEFAULT_BLACKOUT_PATH)
     p_rpl.add_argument("--work-dir", default=DEFAULT_WORK_DIR)
+    p_rpl.add_argument("--simulate-fills", action="store_true", help="Simulate next-bar-open fills and SL/TP/flat exits")
     p_rpl.set_defaults(func=cmd_replay)
 
     a = ap.parse_args(argv)

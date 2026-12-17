@@ -45,6 +45,7 @@ Runs the existing pipeline (`entry -> exit -> timemachine -> budget -> risk -> b
 python .agents\skills\trader-autotrade\autotrade.py run
 python .agents\skills\trader-autotrade\autotrade.py report
 python .agents\skills\trader-autotrade\autotrade.py replay --offline tests\fixtures\fx --date 2026-11-26 --bridge-dir C:\temp\bridge
+python .agents\skills\trader-autotrade\autotrade.py replay --offline tests\fixtures\fx --date 2026-11-26 --bridge-dir C:\temp\bridge --simulate-fills
 ```
 
 - **Start**: run `python .agents\skills\trader-autotrade\autotrade.py run` in PowerShell and keep the window open (optional Windows Task Scheduler: start at `14:50` WIB on weekdays).
