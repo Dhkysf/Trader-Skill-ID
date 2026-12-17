@@ -80,6 +80,12 @@ datetime UtcDayStart(datetime ts)
    return StructToTime(dt);
   }
 
+long ServerOffsetSec()
+  {
+   long raw = (long)TimeTradeServer() - (long)TimeGMT();
+   return (long)MathRound((double)raw / 900.0) * 900;
+  }
+
 int ParseHHMM(string hhmm)
   {
    string parts[];
@@ -183,19 +189,19 @@ void LoadLoggedDeals()
    FileClose(fh);
   }
 
-void AppendDealIfNew(ulong deal_ticket)
+bool AppendDealIfNew(ulong deal_ticket)
   {
-   if(deal_ticket == 0) return;
+   if(deal_ticket == 0) return false;
    string dt_str = IntegerToString((long)deal_ticket);
-   if(ArrayContains(g_logged_deals, dt_str)) return;
-   if(!HistoryDealSelect(deal_ticket)) return;
-   if(HistoryDealGetInteger(deal_ticket, DEAL_MAGIC) != MagicNumber) return;
+   if(ArrayContains(g_logged_deals, dt_str)) return false;
+   if(!HistoryDealSelect(deal_ticket)) return false;
+   if(HistoryDealGetInteger(deal_ticket, DEAL_MAGIC) != MagicNumber) return false;
 
    long entry = HistoryDealGetInteger(deal_ticket, DEAL_ENTRY);
-   if(entry != DEAL_ENTRY_IN && entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT) return;
+   if(entry != DEAL_ENTRY_IN && entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_INOUT) return false;
 
    long   pos_id = HistoryDealGetInteger(deal_ticket, DEAL_POSITION_ID);
-   datetime dtime = (datetime)HistoryDealGetInteger(deal_ticket, DEAL_TIME);
+   datetime dtime = (datetime)(HistoryDealGetInteger(deal_ticket, DEAL_TIME) - ServerOffsetSec());
    string sym    = HistoryDealGetString(deal_ticket, DEAL_SYMBOL);
    long   dtype  = HistoryDealGetInteger(deal_ticket, DEAL_TYPE);
    string side   = (dtype == DEAL_TYPE_BUY) ? "buy" : "sell";
@@ -212,23 +218,27 @@ void AppendDealIfNew(ulong deal_ticket)
                              DoubleToString(price, digits), profit, comm, swap);
 
    int fh = FileOpen(RelPath("deals.txt"), FILE_READ | FILE_WRITE | FILE_TXT | FILE_ANSI | FILE_COMMON);
-   if(fh == INVALID_HANDLE) return;
+   if(fh == INVALID_HANDLE) return false;
    FileSeek(fh, 0, SEEK_END);
    FileWriteString(fh, row);
    FileClose(fh);
    ArrayAppendUnique(g_logged_deals, dt_str);
+   return true;
   }
 
 void SyncTodayHistoryDeals()
   {
-   datetime now_utc = TimeGMT();
-   if(!HistorySelect(UtcDayStart(now_utc), now_utc + 60)) return;
+   long offset = ServerOffsetSec();
+   datetime from_srv = (datetime)((long)UtcDayStart(TimeGMT()) + offset);
+   datetime to_srv   = TimeTradeServer() + 60;
+   if(!HistorySelect(from_srv, to_srv)) return;
    int total = HistoryDealsTotal();
+   ulong tickets[];
+   ArrayResize(tickets, total);
    for(int i = 0; i < total; i++)
-     {
-      ulong dt = HistoryDealGetTicket(i);
-      AppendDealIfNew(dt);
-     }
+      tickets[i] = HistoryDealGetTicket(i);
+   for(int i = 0; i < total; i++)
+      AppendDealIfNew(tickets[i]);
   }
 
 //+------------------------------------------------------------------+
@@ -249,8 +259,10 @@ int CountOurPositions()
 double TodayTotalPnl()
   {
    double pnl = 0.0;
-   datetime now_utc = TimeGMT();
-   if(HistorySelect(UtcDayStart(now_utc), now_utc + 60))
+   long offset = ServerOffsetSec();
+   datetime from_srv = (datetime)((long)UtcDayStart(TimeGMT()) + offset);
+   datetime to_srv   = TimeTradeServer() + 60;
+   if(HistorySelect(from_srv, to_srv))
      {
       int total = HistoryDealsTotal();
       for(int i = 0; i < total; i++)
@@ -344,6 +356,7 @@ void WriteStatus()
    FileWriteString(fh, "ea_trade_allowed=" + IntegerToString(ea_ok) + "\n");
    FileWriteString(fh, "stopped=" + IntegerToString(stopped) + "\n");
    FileWriteString(fh, "flat_time_utc=" + FlatTimeUTC + "\n");
+   FileWriteString(fh, "server_offset_sec=" + IntegerToString(ServerOffsetSec()) + "\n");
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
@@ -572,7 +585,17 @@ void ProcessCommandFile(string filename)
    string msg  = g_trade.ResultRetcodeDescription();
 
    if(ok && (ret == TRADE_RETCODE_DONE || ret == TRADE_RETCODE_DONE_PARTIAL))
+     {
+      if(deal > 0 && fpx <= 0.0 && HistoryDealSelect(deal))
+        {
+         fpx = HistoryDealGetDouble(deal, DEAL_PRICE);
+         double dvol = HistoryDealGetDouble(deal, DEAL_VOLUME);
+         if(dvol > 0.0) fvol = dvol;
+        }
       WriteResult(id, "filled", ret, ord, deal, fpx, fvol, sl, tp, digits, "ok");
+     }
+   else if(ret == TRADE_RETCODE_PLACED)
+      WriteResult(id, "placed", ret, ord, deal, fpx, fvol, sl, tp, digits, msg);
    else
       WriteResult(id, "rejected", ret, ord, deal, fpx, fvol, sl, tp, digits, msg);
   }
@@ -596,6 +619,13 @@ int OnInit()
      }
 
    ParseAllowedSymbols();
+   int nsym = ArraySize(g_symbols);
+   for(int i = 0; i < nsym; i++)
+     {
+      if(!SymbolSelect(g_symbols[i], true))
+         Print("TraderSkillBridge: symbol not found in Market Watch: ", g_symbols[i],
+               " (check SymbolSuffix)");
+     }
    FolderCreate(BridgeFolder, FILE_COMMON);
    FolderCreate(RelPath("inbox"), FILE_COMMON);
    FolderCreate(RelPath("outbox"), FILE_COMMON);
@@ -645,24 +675,31 @@ void OnTimer()
 
    if(DailyLossLimit > 0.0 && g_loss_halted_day != today_key)
      {
-      if(TodayTotalPnl() <= -DailyLossLimit)
+      double pnl = TodayTotalPnl();
+      if(pnl <= -DailyLossLimit)
         {
+         Print("TraderSkillBridge: DailyLossLimit reached; today_pnl=", DoubleToString(pnl, 2));
          CloseAllOurPositions();
          g_loss_halted_day = today_key;
         }
      }
 
+   string cmds[];
    string fname;
    long search = FileFindFirst(RelPath("inbox\\*.cmd"), fname, FILE_COMMON);
    if(search != INVALID_HANDLE)
      {
       do
         {
-         ProcessCommandFile(fname);
+         ArrayAppendUnique(cmds, fname);
         }
       while(FileFindNext(search, fname));
       FileFindClose(search);
      }
+   int ncmd = ArraySize(cmds);
+   if(ncmd > 1) ArraySort(cmds);
+   for(int i = 0; i < ncmd; i++)
+      ProcessCommandFile(cmds[i]);
 
    WriteStatus();
   }
@@ -676,6 +713,10 @@ void OnTradeTransaction(const MqlTradeTransaction &trans,
   {
    if(!IsDemoAccount()) return;
    if(trans.type == TRADE_TRANSACTION_DEAL_ADD && trans.deal > 0)
-      AppendDealIfNew(trans.deal);
+     {
+      if(AppendDealIfNew(trans.deal))
+         Print("TraderSkillBridge: deal ", IntegerToString((long)trans.deal),
+               " logged; today_pnl=", DoubleToString(TodayTotalPnl(), 2));
+     }
   }
 //+------------------------------------------------------------------+

@@ -286,9 +286,9 @@ def cmd_status(a):
         scalars.get("balance", "?"), scalars.get("currency", ""),
         scalars.get("equity", "?"), scalars.get("currency", ""),
     ))
-    print("  Algo trading: terminal=%s ea=%s | stopped=%s | heartbeat=%.1fs ago" % (
+    print("  Algo trading: terminal=%s ea=%s | stopped=%s | heartbeat=%.1fs ago | server_offset_sec=%s" % (
         scalars.get("terminal_trade_allowed", "0"), scalars.get("ea_trade_allowed", "0"),
-        scalars.get("stopped", "0"), age,
+        scalars.get("stopped", "0"), age, scalars.get("server_offset_sec", "?"),
     ))
     print("  EA FlatTimeUTC: %s | Profile flat: %s UTC (%s WIB)" % (
         ea_flat or "unset", prof_utc.strftime("%H:%M"), prof_wib.strftime("%H:%M"),
@@ -428,6 +428,22 @@ def cmd_send(a):
         return 1
 
     st = res.get("status", "").lower()
+    if st == "placed":
+        state = ticket.load_state(a.state)
+        entry = {
+            "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
+            "fingerprint": fp, "symbol": sym, "side": str(order.get("side", "")).lower(),
+            "qty": ticket._str_num(vol), "status": "placed", "command_id": cmd_id,
+            "broker": "mt5-demo",
+        }
+        if res.get("ticket") and str(res.get("ticket")) != "0":
+            entry["mt5_ticket"] = str(res.get("ticket"))
+        state.setdefault("orders", []).append(entry)
+        ticket.write_json(a.state, state)
+        print("MT5 placed (retcode=%s, ticket=%s, id=%s): order accepted, not yet filled; do NOT resend."
+              % (res.get("retcode", "0"), res.get("ticket", "0"), cmd_id))
+        print("Run `bridge.py sync` and `bridge.py positions` to check whether the order filled.")
+        return 1
     if st != "filled":
         print("MT5 %s (retcode=%s): %s" % (st, res.get("retcode", "0"), res.get("message", "")))
         return 1
@@ -537,6 +553,16 @@ def cmd_sync(a):
             added += 1
 
     # 2. Replay unseen deals from deals.txt
+    filled_cids = set(
+        r.get("command_id") for r in state.get("orders", [])
+        if r.get("status") == "filled" and r.get("command_id")
+    )
+    placed_by_ticket = {}
+    for rec in state.get("orders", []):
+        if rec.get("status") == "placed" and rec.get("mt5_ticket"):
+            if rec.get("command_id") not in filled_cids:
+                placed_by_ticket[str(rec["mt5_ticket"])] = rec
+
     deals_path = os.path.join(bdir, "deals.txt")
     if os.path.isfile(deals_path):
         with open(deals_path, encoding="utf-8", errors="replace") as fh:
@@ -547,7 +573,7 @@ def cmd_sync(a):
                 cols = [c.strip() for c in line.split(",")]
                 if len(cols) < 10:
                     continue
-                dt_id, _pos_id, t_str, bsym, side, vol_s, px_s, _prof, comm_s, swap_s = cols[:10]
+                dt_id, pos_id, t_str, bsym, side, vol_s, px_s, _prof, comm_s, swap_s = cols[:10]
                 if not dt_id or dt_id in seen_deals:
                     continue
                 sym = to_pack_symbol(cfg, p, bsym)
@@ -556,9 +582,17 @@ def cmd_sync(a):
                 t_utc = _parse_utc(t_str) or now_utc
                 day = market.to_local(p, t_utc).date().isoformat()
                 cost = max(0.0, -(float(comm_s) + float(swap_s)))
+                matched = placed_by_ticket.get(pos_id) if pos_id not in ("", "0") else None
+                if matched and (matched.get("symbol") != sym or matched.get("side") != side.lower()):
+                    matched = None
+                if matched:
+                    placed_by_ticket.pop(pos_id, None)
                 _record_fill_both(
                     a.state, a.portfolio, cfg, p, t_utc, day, sym, side.lower(),
                     float(vol_s), float(px_s), fee=cost if cost > 0 else None,
+                    fp=matched.get("fingerprint") if matched else None,
+                    cmd_id=matched.get("command_id") if matched else None,
+                    mt5_ticket=pos_id if pos_id not in ("", "0") else None,
                     deal_ticket=dt_id,
                 )
                 seen_deals.add(dt_id)

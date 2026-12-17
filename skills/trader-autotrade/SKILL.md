@@ -70,6 +70,12 @@ python "<skill-dir>/bridge.py" sync
    `Expert=TraderSkillBridge` (never put your password in `start.ini`).
 7. Keep Windows sleep turned **off** during trading sessions.
 
+## Manual Verification Checklist
+
+- `bridge.py status` shows `server_offset_sec` (e.g. `7200` for GMT+2 or `10800` for GMT+3).
+- After a losing demo trade, `today_pnl` in the MT5 Experts log matches MT5 History for today's UTC day.
+- Each `deals.txt` `time_utc` equals MT5 History deal time minus `server_offset_sec`.
+
 ## Out of scope
 
 - Automatic decision loop (Part 2), news/calendar brake (Part 3), live

@@ -7,7 +7,7 @@ Plain-ASCII `key=value` file protocol between `bridge.py` (Python stdlib) and `T
 - **Default folder**: `%APPDATA%\MetaQuotes\Terminal\Common\Files\TraderSkillID\`
   - MQL5 uses `FILE_COMMON` with relative path `TraderSkillID\...`.
   - Python resolves `%APPDATA%` and allows override via `--bridge-dir` or `config.json` `autotrade.bridge_dir`.
-- **Encoding**: Plain ASCII text (`FILE_TXT | FILE_ANSI` in MQL5; `encoding="ascii"` / `"utf-8"` in Python), LF line endings, one `key=value` per line. No JSON in MQL5.
+- **Encoding**: Plain ASCII text (`FILE_TXT | FILE_ANSI` in MQL5; `encoding="ascii"` / `"utf-8"` in Python), one `key=value` per line. No JSON in MQL5. Python writes LF; MQL5 `FILE_TXT` writes CRLF (`\r\n`), and both the EA (`FileReadString` + trim) and `bridge.py` (`.strip()`) handle LF and CRLF.
 - **Timestamps**: UTC ISO-8601 `YYYY-MM-DDTHH:MM:SSZ` (e.g. `2026-11-26T08:20:05Z`).
 
 ## 2. Subfolders and Files
@@ -32,7 +32,8 @@ The EA writes `outbox/<id>.tmp` and moves/renames to `outbox/<id>.res` (`FILE_CO
 
 Fields:
 - `id`: matching command ID
-- `status`: `filled` | `rejected` | `expired` | `error`
+- `status`: `filled` | `placed` | `rejected` | `expired` | `error`
+  - `placed` (`TRADE_RETCODE_PLACED`, 10008): market order accepted by broker, not yet filled. `bridge.py` records `status="placed"` like `unknown`, refuses resend, and `bridge.py sync` resolves it from `deals.txt` by position/order ticket.
 - `retcode`: MT5 trade server retcode (`0` on local validation reject/expire)
 - `ticket`: MT5 order/position ticket (`0` if not placed)
 - `deal_ticket`: MT5 deal ticket (`0` if not filled)
@@ -63,6 +64,7 @@ Scalar fields:
 - `ea_trade_allowed`: `0` | `1`
 - `stopped`: `0` | `1` (1 when `STOP` file is present)
 - `flat_time_utc`: EA `FlatTimeUTC` input (`HH:MM`)
+- `server_offset_sec`: trade server time minus UTC in seconds, rounded to nearest 15 min (e.g. `7200` or `10800`)
 
 Repeating lines:
 - `position=<ticket>,<symbol>,<side>,<volume>,<open_price>,<sl>,<tp>,<profit>` (only positions matching EA `MagicNumber`; `symbol` is broker symbol)
@@ -72,8 +74,8 @@ Repeating lines:
 One comma-separated line per deal matching `MagicNumber` (`DEAL_ENTRY_IN`, `DEAL_ENTRY_OUT`, `DEAL_ENTRY_INOUT`):
 `<deal_ticket>,<position_id>,<time_utc>,<symbol>,<side>,<volume>,<price>,<profit>,<commission>,<swap>`
 
-- Appended by `OnTradeTransaction` (`TRADE_TRANSACTION_DEAL_ADD`).
-- **EA restart recovery**: in `OnInit()`, after verifying `ACCOUNT_TRADE_MODE_DEMO`, the EA calls `HistorySelect` for the current UTC day and appends any deal matching `MagicNumber` whose `deal_ticket` is not already in `deals.txt`.
+- Appended by `OnTradeTransaction` (`TRADE_TRANSACTION_DEAL_ADD`). `time_utc` is `DEAL_TIME - server_offset_sec` (true UTC).
+- **EA restart recovery**: in `OnInit()`, after verifying `ACCOUNT_TRADE_MODE_DEMO`, the EA calls `HistorySelect` for the current UTC day in server-time bounds (`UTC midnight + server_offset_sec` to `TimeTradeServer() + 60`) and appends any deal matching `MagicNumber` whose `deal_ticket` is not already in `deals.txt`.
 
 ### `STOP` (Kill Switch)
 Empty or short text file at `<bridge_dir>\STOP`. While present, the EA closes all positions with its `MagicNumber` and refuses all new `open` commands until `STOP` is deleted (`bridge.py resume`).
