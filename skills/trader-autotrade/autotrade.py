@@ -1001,12 +1001,12 @@ def cmd_report(a):
 
 
 def _refuse_real_mt5_dir(bdir):
-    norm = os.path.normcase(os.path.abspath(bdir)).replace("\\", "/")
+    norm = os.path.normcase(os.path.abspath(bdir)).replace("\\", "/").lower()
     appdata = os.environ.get("APPDATA")
     if appdata:
         real_mt5 = os.path.normcase(
             os.path.abspath(os.path.join(appdata, "MetaQuotes", "Terminal", "Common", "Files", "TraderSkillID"))
-        ).replace("\\", "/")
+        ).replace("\\", "/").lower()
         if norm == real_mt5 or norm.startswith(real_mt5 + "/"):
             raise AutotradeError("replay refuses to use the real MT5 Common\\Files\\TraderSkillID folder: %s" % bdir)
     if "/common/files/traderskillid" in norm:

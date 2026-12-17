@@ -1197,6 +1197,11 @@ class AutotradeRunnerTests(unittest.TestCase):
             self.assertIn("skip-2", out)
             self.assertIn("skip-6", out)
 
+    def test_refuse_real_mt5_dir_case_insensitive_posix(self):
+        with self.assertRaises(autotrade.AutotradeError):
+            autotrade._refuse_real_mt5_dir("/tmp/x/MetaQuotes/Terminal/Common/Files/TraderSkillID")
+        autotrade._refuse_real_mt5_dir("/tmp/x/sim")
+
 
 if __name__ == "__main__":
     unittest.main()
