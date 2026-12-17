@@ -1,0 +1,624 @@
+#!/usr/bin/env python3
+"""MT5 demo-only file bridge for Trader Skill ID (Python 3.8+ stdlib only).
+
+Reads trader/orders.json, trader/state/risk.json, and trader/state/broker.json,
+enforces demo-only, FX-only, risk PASS, explicit "yes", one-send-per-approval,
+and DST flat-time checks, then communicates with TraderSkillBridge.mq5 via
+plain-ASCII key=value files.
+"""
+import argparse
+import datetime
+import os
+import random
+import re
+import sys
+import time
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_CORE = os.path.normpath(os.path.join(_HERE, "..", "trader-core"))
+_BROKER = os.path.normpath(os.path.join(_HERE, "..", "trader-broker"))
+for _d in (_CORE, _BROKER):
+    if _d not in sys.path:
+        sys.path.insert(0, _d)
+
+import market  # noqa: E402
+import ticket  # noqa: E402
+
+
+class BridgeError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- time & config
+
+def _parse_utc(text):
+    if not text:
+        return None
+    s = str(text).strip()
+    if s.endswith("Z"):
+        s = s[:-1]
+    try:
+        return datetime.datetime.strptime(s, "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _fmt_utc(dt):
+    return dt.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _parse_hhmm(text):
+    m = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", (text or "").strip())
+    if not m:
+        return None
+    return int(m.group(1)) * 60 + int(m.group(2))
+
+
+def _load_cfg_and_profile(config_path):
+    cfg = ticket.read_json(config_path, "config", required=False) or {}
+    p = market.from_config(cfg)
+    if not market.is_fx(p):
+        raise BridgeError("trader-autotrade is forex-only (config market must be 'fx', got %r)" % p.get("id"))
+    return cfg, p
+
+
+def _require_enabled(cfg):
+    at = cfg.get("autotrade") or {}
+    if at.get("enabled") is not True:
+        raise BridgeError("autotrade.enabled is false in config.json; set it to true to use the MT5 demo bridge")
+    return at
+
+
+def _resolve_bridge_dir(bridge_dir_arg, cfg):
+    if bridge_dir_arg:
+        return os.path.abspath(bridge_dir_arg)
+    at = cfg.get("autotrade") or {}
+    if at.get("bridge_dir"):
+        return os.path.abspath(at["bridge_dir"])
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        return os.path.join(appdata, "MetaQuotes", "Terminal", "Common", "Files", "TraderSkillID")
+    raise BridgeError("cannot determine MT5 Common Files folder (APPDATA not set); pass --bridge-dir")
+
+
+# ---------------------------------------------------------------- symbol mapping
+
+def to_broker_symbol(cfg, pack_sym):
+    smap = (cfg.get("autotrade") or {}).get("symbol_map") or {}
+    return str(smap.get(pack_sym, pack_sym))
+
+
+def to_pack_symbol(cfg, p, broker_sym):
+    smap = (cfg.get("autotrade") or {}).get("symbol_map") or {}
+    for k, v in smap.items():
+        if v == broker_sym:
+            return market.base_symbol(p, k)
+    up = str(broker_sym or "").strip().upper()
+    pairs = market.pair_symbols(p)
+    if up in pairs:
+        return up
+    for pair in pairs:
+        if up.startswith(pair):
+            return pair
+    return up
+
+
+def _require_fx_symbol(p, symbol):
+    sym = market.base_symbol(p, symbol)
+    try:
+        market.require_pair(p, sym)
+    except ValueError as e:
+        raise BridgeError("forex-only bridge refused %r: %s" % (symbol, e))
+    return sym
+
+
+# ---------------------------------------------------------------- status & flat time
+
+def _read_kv_file(path):
+    scalars = {}
+    positions = []
+    quotes = {}
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k == "position":
+                cols = [c.strip() for c in v.split(",")]
+                if len(cols) >= 8:
+                    positions.append({
+                        "ticket": cols[0], "symbol": cols[1], "side": cols[2],
+                        "volume": float(cols[3]), "open_price": float(cols[4]),
+                        "sl": float(cols[5]), "tp": float(cols[6]), "profit": float(cols[7]),
+                    })
+            elif k == "quote":
+                cols = [c.strip() for c in v.split(",")]
+                if len(cols) >= 4:
+                    quotes[cols[0]] = {
+                        "symbol": cols[0], "bid": float(cols[1]),
+                        "ask": float(cols[2]), "spread_points": int(float(cols[3])),
+                    }
+            else:
+                scalars[k] = v
+    return scalars, positions, quotes
+
+
+def read_status(bridge_dir, now_utc, max_age=10):
+    path = os.path.join(bridge_dir, "status.txt")
+    if not os.path.isfile(path):
+        raise BridgeError("status.txt not found in %s (is TraderSkillBridge.mq5 running in MT5?)" % bridge_dir)
+    scalars, positions, quotes = _read_kv_file(path)
+    ts = _parse_utc(scalars.get("time_utc"))
+    if ts is None:
+        raise BridgeError("status.txt has invalid time_utc: %r" % scalars.get("time_utc"))
+    age = (now_utc - ts).total_seconds()
+    if age > max_age:
+        raise BridgeError("status.txt is stale (%.1fs old, max %ds); check MT5 EA" % (age, max_age))
+    mode = (scalars.get("trade_mode") or "").lower()
+    if mode != "demo":
+        raise BridgeError("DEMO ONLY: refused because MT5 trade_mode is %r (must be 'demo')" % mode)
+    return scalars, positions, quotes, age
+
+
+def profile_flat_utc(now_utc, cfg, p):
+    """Return (prof_utc_dt, prof_wib_dt) for today's FX flat_by time."""
+    flat_str = cfg.get("flat_by") or (p.get("defaults") or {}).get("flat_by") or "16:45"
+    hm = _parse_hhmm(flat_str)
+    if hm is None:
+        hm = 16 * 60 + 45
+    local_d = market.to_local(p, now_utc).date()
+    local_dt = datetime.datetime.combine(local_d, datetime.time(hm // 60, hm % 60))
+    utc_dt = market.local_to_utc(p, local_dt)
+    wib_dt = utc_dt + datetime.timedelta(hours=7)
+    return utc_dt, wib_dt
+
+
+def flat_time_diff_minutes(ea_flat_str, prof_utc_dt):
+    """Signed minutes (ea_flat - prof_flat), wrapped to [-720, 720]."""
+    ea_min = _parse_hhmm(ea_flat_str)
+    if ea_min is None:
+        return None
+    prof_min = prof_utc_dt.hour * 60 + prof_utc_dt.minute
+    diff = ea_min - prof_min
+    if diff > 720:
+        diff -= 1440
+    elif diff < -720:
+        diff += 1440
+    return diff
+
+
+# ---------------------------------------------------------------- atomic I/O
+
+def _atomic_write_text(path, text):
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    tmp = path[:-4] + ".tmp" if path.endswith(".cmd") else (path + ".tmp")
+    with open(tmp, "w", encoding="ascii", newline="\n") as fh:
+        fh.write(text)
+        fh.flush()
+    os.replace(tmp, path)
+
+
+def _send_and_wait(bridge_dir, cmd_id, fields, timeout=15.0, poll=0.2):
+    lines = ["%s=%s" % (k, v) for k, v in fields]
+    cmd_path = os.path.join(bridge_dir, "inbox", "%s.cmd" % cmd_id)
+    _atomic_write_text(cmd_path, "\n".join(lines) + "\n")
+
+    res_path = os.path.join(bridge_dir, "outbox", "%s.res" % cmd_id)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() <= deadline:
+        if os.path.isfile(res_path):
+            scalars, _, _ = _read_kv_file(res_path)
+            if scalars.get("id") == cmd_id and scalars.get("status"):
+                return scalars
+        time.sleep(poll)
+    return None
+
+
+# ---------------------------------------------------------------- broker.json helpers
+
+def _recorded_deal_tickets(state):
+    out = set()
+    for rec in state.get("orders", []):
+        dt = rec.get("mt5_deal_ticket")
+        if dt is not None and str(dt) not in ("", "0"):
+            out.add(str(dt))
+    return out
+
+
+def _has_prior_send(state, fp, today):
+    for rec in state.get("orders", []):
+        if rec.get("fingerprint") == fp and ticket.rec_day(rec) == today:
+            if rec.get("status") in ("sent", "placed", "filled", "unknown"):
+                return rec
+    return None
+
+
+def _record_fill_both(state_path, portfolio_path, cfg, p, now, today, sym, side, qty, price,
+                      fee=None, fp=None, cmd_id=None, mt5_ticket=None, deal_ticket=None):
+    usdidr = None
+    if os.path.exists("trader/prices.json"):
+        pdoc = ticket.read_json("trader/prices.json", "prices", required=False) or {}
+        usdidr = ticket._f((pdoc.get("prices") or {}).get("USDIDR"))
+    pf, calc_fee = ticket.apply_fill(portfolio_path, cfg, sym, side, qty, price, today, p, fee, usdidr=usdidr)
+    shown_fee = calc_fee if (calc_fee or fee is not None) else None
+
+    state = ticket.load_state(state_path)
+    px_s = market.price(p, price, symbol=sym)
+    entry = {
+        "at": ticket.local_iso(now, p=p), "date": today, "status": "filled",
+        "symbol": sym, "side": side, "qty": ticket._str_num(float(qty)), "price": float(price),
+        "plain": "%s %s %s at %s" % (side.upper(), ticket._str_num(float(qty)), sym, px_s),
+        "broker": "mt5-demo",
+    }
+    if shown_fee is not None:
+        entry["fee"] = shown_fee
+    if fp:
+        entry["fingerprint"] = fp
+    if cmd_id:
+        entry["command_id"] = cmd_id
+    if mt5_ticket and str(mt5_ticket) != "0":
+        entry["mt5_ticket"] = str(mt5_ticket)
+    if deal_ticket and str(deal_ticket) != "0":
+        entry["mt5_deal_ticket"] = str(deal_ticket)
+    state.setdefault("orders", []).append(entry)
+    ticket.write_json(state_path, state)
+    return pf
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_status(a):
+    cfg, p = _load_cfg_and_profile(a.config)
+    bdir = _resolve_bridge_dir(a.bridge_dir, cfg)
+    now_utc = ticket.parse_now(a.now, p=p)
+    scalars, positions, quotes, age = read_status(bdir, now_utc)
+    prof_utc, prof_wib = profile_flat_utc(now_utc, cfg, p)
+    ea_flat = scalars.get("flat_time_utc", "")
+    diff = flat_time_diff_minutes(ea_flat, prof_utc)
+
+    print("MT5 Bridge Status (DEMO ONLY)")
+    print("  Account: %s (%s) | mode=%s | balance=%s %s | equity=%s %s" % (
+        scalars.get("login", "?"), scalars.get("server", "?"), scalars.get("trade_mode"),
+        scalars.get("balance", "?"), scalars.get("currency", ""),
+        scalars.get("equity", "?"), scalars.get("currency", ""),
+    ))
+    print("  Algo trading: terminal=%s ea=%s | stopped=%s | heartbeat=%.1fs ago" % (
+        scalars.get("terminal_trade_allowed", "0"), scalars.get("ea_trade_allowed", "0"),
+        scalars.get("stopped", "0"), age,
+    ))
+    print("  EA FlatTimeUTC: %s | Profile flat: %s UTC (%s WIB)" % (
+        ea_flat or "unset", prof_utc.strftime("%H:%M"), prof_wib.strftime("%H:%M"),
+    ))
+    if diff is not None and diff > 0:
+        print("  WARNING: EA FlatTimeUTC (%s UTC) is %d min later than today's profile flat time (%s UTC / %s WIB)."
+              % (ea_flat, diff, prof_utc.strftime("%H:%M"), prof_wib.strftime("%H:%M")))
+    print("  Positions: %d | Quotes: %d" % (len(positions), len(quotes)))
+    return 0
+
+
+def cmd_quote(a):
+    cfg, p = _load_cfg_and_profile(a.config)
+    bdir = _resolve_bridge_dir(a.bridge_dir, cfg)
+    now_utc = ticket.parse_now(a.now, p=p)
+    _, _, quotes, _ = read_status(bdir, now_utc)
+    sym = _require_fx_symbol(p, a.symbol)
+    bsym = to_broker_symbol(cfg, sym)
+    q = quotes.get(bsym)
+    if not q:
+        raise BridgeError("no quote for %s (broker symbol %s) in status.txt" % (sym, bsym))
+    label = sym if bsym == sym else "%s (%s)" % (sym, bsym)
+    print("%s  bid=%s  ask=%s  spread=%d pts" % (
+        label, market.price(p, q["bid"], symbol=sym), market.price(p, q["ask"], symbol=sym), q["spread_points"],
+    ))
+    return 0
+
+
+def cmd_positions(a):
+    cfg, p = _load_cfg_and_profile(a.config)
+    bdir = _resolve_bridge_dir(a.bridge_dir, cfg)
+    now_utc = ticket.parse_now(a.now, p=p)
+    _, positions, _, _ = read_status(bdir, now_utc)
+    if not positions:
+        print("No open MT5 positions for this EA.")
+        return 0
+    for pos in positions:
+        sym = to_pack_symbol(cfg, p, pos["symbol"])
+        print("  #%s %s %s %.2f @ %s | SL %s TP %s | PnL %.2f" % (
+            pos["ticket"], pos["side"].upper(), sym, pos["volume"],
+            market.price(p, pos["open_price"], symbol=sym),
+            market.price(p, pos["sl"], symbol=sym),
+            market.price(p, pos["tp"], symbol=sym),
+            pos["profit"],
+        ))
+    return 0
+
+
+def cmd_send(a):
+    cfg, p = _load_cfg_and_profile(a.config)
+    at = _require_enabled(cfg)
+    bdir = _resolve_bridge_dir(a.bridge_dir, cfg)
+    now_utc = ticket.parse_now(a.now, p=p)
+    today = ticket.market.to_local(p, now_utc).date().isoformat()
+
+    orders_doc = ticket.read_json(a.orders, "orders")
+    orders = orders_doc.get("orders") if isinstance(orders_doc, dict) else orders_doc
+    order = ticket._pick(orders, a.index)
+
+    sym = _require_fx_symbol(p, order.get("symbol"))
+    allowed = at.get("allowed_symbols") or []
+    if allowed and sym not in [market.base_symbol(p, s) for s in allowed]:
+        raise BridgeError("%s is not in autotrade.allowed_symbols" % sym)
+
+    vol = ticket._f(order.get("qty"))
+    max_vol = ticket._f(at.get("max_volume"))
+    if vol is None or vol <= 0:
+        raise BridgeError("order %d has invalid qty: %r" % (a.index, order.get("qty")))
+    if max_vol is not None and vol > max_vol + 1e-9:
+        raise BridgeError("order %d volume %.2f exceeds autotrade.max_volume %.2f" % (a.index, vol, max_vol))
+
+    sl = ticket._f(order.get("stop_loss_stop_price")) or ticket._f((order.get("plan") or {}).get("stop"))
+    tp = ticket._f(order.get("take_profit_limit_price")) or ticket._f((order.get("plan") or {}).get("target"))
+    if not sl or not tp:
+        raise BridgeError("order %d must have both stop-loss and take-profit" % a.index)
+
+    risk = ticket.read_json(a.risk, "risk check", required=False)
+    state = ticket.load_state(a.state)
+    fp = ticket.fingerprint(order)
+
+    rv, why = ticket.risk_verdict(risk, fp, today)
+    if rv is None or rv.get("verdict") != "PASS":
+        raise BridgeError("order %d does not have a matching trader-risk PASS today (%s)" % (a.index, why or "BLOCK"))
+
+    prior = _has_prior_send(state, fp, today)
+    if prior:
+        raise BridgeError("order %d already has a %s record today; one send per approval" % (a.index, prior.get("status")))
+
+    rec = ticket.latest(state, fp, today)
+    if not rec or rec.get("status") != "approved":
+        raise BridgeError("order %d has no explicit 'yes' approval in %s" % (a.index, a.state))
+
+    scalars, _, quotes, _ = read_status(bdir, now_utc)
+    if scalars.get("stopped") == "1":
+        raise BridgeError("STOP file is active in %s; run bridge.py resume first" % bdir)
+    if scalars.get("terminal_trade_allowed") != "1" or scalars.get("ea_trade_allowed") != "1":
+        raise BridgeError("algorithmic trading is disabled in MT5 (terminal=%s, ea=%s)"
+                          % (scalars.get("terminal_trade_allowed"), scalars.get("ea_trade_allowed")))
+
+    prof_utc, prof_wib = profile_flat_utc(now_utc, cfg, p)
+    ea_flat = scalars.get("flat_time_utc", "")
+    diff = flat_time_diff_minutes(ea_flat, prof_utc)
+    if diff is None or diff > 5:
+        raise BridgeError("EA FlatTimeUTC (%s UTC) is more than 5 min later than today's profile flat time (%s UTC / %s WIB)"
+                          % (ea_flat or "unset", prof_utc.strftime("%H:%M"), prof_wib.strftime("%H:%M")))
+
+    bsym = to_broker_symbol(cfg, sym)
+    if bsym not in quotes:
+        raise BridgeError("broker symbol %s is not in status.txt quotes" % bsym)
+
+    cmd_id = "%s-%s-%04d" % (now_utc.strftime("%Y%m%d%H%M%S"), fp[:8], random.randint(0, 9999))
+    fields = [
+        ("id", cmd_id),
+        ("created_utc", _fmt_utc(now_utc)),
+        ("action", "open"),
+        ("symbol", bsym),
+        ("side", str(order.get("side", "")).lower()),
+        ("volume", "%.2f" % vol),
+        ("sl", market.price(p, sl, symbol=sym)),
+        ("tp", market.price(p, tp, symbol=sym)),
+        ("deviation_points", str(a.deviation)),
+        ("comment", "TSID-%s" % fp[:8]),
+    ]
+    res = _send_and_wait(bdir, cmd_id, fields, timeout=a.timeout, poll=a.poll)
+
+    if res is None:
+        state = ticket.load_state(a.state)
+        state.setdefault("orders", []).append({
+            "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,
+            "fingerprint": fp, "symbol": sym, "side": str(order.get("side", "")).lower(),
+            "qty": ticket._str_num(vol), "status": "unknown", "command_id": cmd_id,
+            "broker": "mt5-demo",
+        })
+        ticket.write_json(a.state, state)
+        print("TIMEOUT waiting for MT5 result (id=%s). Recorded status 'unknown'; do NOT resend." % cmd_id)
+        print("Run `bridge.py sync` and `bridge.py positions` to check whether the order filled.")
+        return 1
+
+    st = res.get("status", "").lower()
+    if st != "filled":
+        print("MT5 %s (retcode=%s): %s" % (st, res.get("retcode", "0"), res.get("message", "")))
+        return 1
+
+    fill_px = float(res["price"])
+    fill_vol = float(res.get("volume") or vol)
+    pf = _record_fill_both(
+        a.state, a.portfolio, cfg, p, now_utc, today, sym, str(order.get("side", "")).lower(),
+        fill_vol, fill_px, fp=fp, cmd_id=cmd_id,
+        mt5_ticket=res.get("ticket"), deal_ticket=res.get("deal_ticket"),
+    )
+    print("FILLED %s %.2f %s at %s (ticket=%s, deal=%s). Cash now %s." % (
+        str(order.get("side", "")).upper(), fill_vol, sym, market.price(p, fill_px, symbol=sym),
+        res.get("ticket", "0"), res.get("deal_ticket", "0"),
+        market.money(p, pf["cash"], currency=market.account_currency(p, cfg)),
+    ))
+    return 0
+
+
+def cmd_close(a):
+    cfg, p = _load_cfg_and_profile(a.config)
+    _require_enabled(cfg)
+    bdir = _resolve_bridge_dir(a.bridge_dir, cfg)
+    now_utc = ticket.parse_now(a.now, p=p)
+    scalars, _, _, _ = read_status(bdir, now_utc)
+    if scalars.get("terminal_trade_allowed") != "1" or scalars.get("ea_trade_allowed") != "1":
+        raise BridgeError("algorithmic trading is disabled in MT5")
+
+    if a.all:
+        action, bsym, sym_label = "close_all", "", "ALL"
+    else:
+        if not a.symbol:
+            raise BridgeError("pass SYMBOL or --all")
+        sym = _require_fx_symbol(p, a.symbol)
+        bsym = to_broker_symbol(cfg, sym)
+        action, sym_label = "close", sym
+
+    cmd_id = "%s-close-%04d" % (now_utc.strftime("%Y%m%d%H%M%S"), random.randint(0, 9999))
+    fields = [
+        ("id", cmd_id), ("created_utc", _fmt_utc(now_utc)), ("action", action),
+        ("symbol", bsym), ("side", ""), ("volume", "0"), ("sl", "0"), ("tp", "0"),
+        ("deviation_points", str(a.deviation)), ("comment", "TSID-close"),
+    ]
+    res = _send_and_wait(bdir, cmd_id, fields, timeout=a.timeout, poll=a.poll)
+    if res is None:
+        print("TIMEOUT waiting for close result (id=%s). Run `bridge.py sync` and `bridge.py positions`." % cmd_id)
+        return 1
+    if res.get("status", "").lower() != "filled":
+        print("MT5 close %s: %s" % (res.get("status"), res.get("message", "")))
+        return 1
+    print("Close %s: %s" % (sym_label, res.get("message", "ok")))
+    return 0
+
+
+def cmd_stop(a):
+    cfg, _ = _load_cfg_and_profile(a.config)
+    bdir = _resolve_bridge_dir(a.bridge_dir, cfg)
+    _atomic_write_text(os.path.join(bdir, "STOP"), "STOP\n")
+    print("Created STOP file in %s. EA will close all MagicNumber positions and refuse new opens." % bdir)
+    return 0
+
+
+def cmd_resume(a):
+    cfg, _ = _load_cfg_and_profile(a.config)
+    bdir = _resolve_bridge_dir(a.bridge_dir, cfg)
+    stop_path = os.path.join(bdir, "STOP")
+    if os.path.isfile(stop_path):
+        os.remove(stop_path)
+        print("Deleted STOP file in %s." % bdir)
+    else:
+        print("No STOP file present in %s." % bdir)
+    return 0
+
+
+def cmd_sync(a):
+    cfg, p = _load_cfg_and_profile(a.config)
+    bdir = _resolve_bridge_dir(a.bridge_dir, cfg)
+    now_utc = ticket.parse_now(a.now, p=p)
+    state = ticket.load_state(a.state)
+    seen_deals = _recorded_deal_tickets(state)
+    added = 0
+
+    # 1. Check any unresolved 'unknown' commands in outbox/
+    for rec in list(state.get("orders", [])):
+        if rec.get("status") != "unknown" or not rec.get("command_id"):
+            continue
+        cid = rec["command_id"]
+        res_path = os.path.join(bdir, "outbox", "%s.res" % cid)
+        if not os.path.isfile(res_path):
+            continue
+        res, _, _ = _read_kv_file(res_path)
+        if res.get("status", "").lower() == "filled":
+            dt_id = str(res.get("deal_ticket") or "0")
+            if dt_id != "0" and dt_id in seen_deals:
+                continue
+            sym = _require_fx_symbol(p, rec.get("symbol"))
+            t_utc = _parse_utc(res.get("time_utc")) or now_utc
+            day = market.to_local(p, t_utc).date().isoformat()
+            _record_fill_both(
+                a.state, a.portfolio, cfg, p, t_utc, day, sym, rec["side"],
+                float(res.get("volume") or rec["qty"]), float(res["price"]),
+                fp=rec.get("fingerprint"), cmd_id=cid,
+                mt5_ticket=res.get("ticket"), deal_ticket=dt_id,
+            )
+            if dt_id != "0":
+                seen_deals.add(dt_id)
+            added += 1
+
+    # 2. Replay unseen deals from deals.txt
+    deals_path = os.path.join(bdir, "deals.txt")
+    if os.path.isfile(deals_path):
+        with open(deals_path, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line:
+                    continue
+                cols = [c.strip() for c in line.split(",")]
+                if len(cols) < 10:
+                    continue
+                dt_id, _pos_id, t_str, bsym, side, vol_s, px_s, _prof, comm_s, swap_s = cols[:10]
+                if not dt_id or dt_id in seen_deals:
+                    continue
+                sym = to_pack_symbol(cfg, p, bsym)
+                if sym not in market.pair_symbols(p):
+                    continue
+                t_utc = _parse_utc(t_str) or now_utc
+                day = market.to_local(p, t_utc).date().isoformat()
+                cost = max(0.0, -(float(comm_s) + float(swap_s)))
+                _record_fill_both(
+                    a.state, a.portfolio, cfg, p, t_utc, day, sym, side.lower(),
+                    float(vol_s), float(px_s), fee=cost if cost > 0 else None,
+                    deal_ticket=dt_id,
+                )
+                seen_deals.add(dt_id)
+                added += 1
+
+    print("Sync complete: %d new fill(s) recorded." % added)
+    return 0
+
+
+# ---------------------------------------------------------------- CLI
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="MT5 demo-only file bridge for Trader Skill ID")
+    ap.add_argument("--config", default="trader/config.json")
+    ap.add_argument("--bridge-dir", default=None)
+    ap.add_argument("--now", default=None, help="Pin clock (e.g. '2026-11-26 05:00' or '...Z')")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Check MT5 demo status, algo flags, heartbeat, and FlatTimeUTC")
+
+    pq = sub.add_parser("quote", help="Show live bid/ask/spread from status.txt")
+    pq.add_argument("symbol")
+
+    sub.add_parser("positions", help="List open MT5 positions for this EA")
+
+    ps = sub.add_parser("send", help="Send an approved order from trader/orders.json to MT5 demo")
+    ps.add_argument("--index", type=int, required=True)
+    ps.add_argument("--orders", default="trader/orders.json")
+    ps.add_argument("--risk", default="trader/state/risk.json")
+    ps.add_argument("--state", default="trader/state/broker.json")
+    ps.add_argument("--portfolio", default="trader/portfolio.json")
+    ps.add_argument("--deviation", type=int, default=20)
+    ps.add_argument("--timeout", type=float, default=15.0)
+    ps.add_argument("--poll", type=float, default=0.2)
+
+    pc = sub.add_parser("close", help="Close open MT5 position(s) for this EA")
+    pc.add_argument("symbol", nargs="?")
+    pc.add_argument("--all", action="store_true")
+    pc.add_argument("--deviation", type=int, default=20)
+    pc.add_argument("--timeout", type=float, default=15.0)
+    pc.add_argument("--poll", type=float, default=0.2)
+
+    sub.add_parser("stop", help="Create STOP file to close all EA positions and halt opens")
+    sub.add_parser("resume", help="Delete STOP file to resume")
+
+    py = sub.add_parser("sync", help="Idempotently sync outbox/ and deals.txt into broker.json")
+    py.add_argument("--state", default="trader/state/broker.json")
+    py.add_argument("--portfolio", default="trader/portfolio.json")
+
+    args = ap.parse_args(argv)
+    handlers = {
+        "status": cmd_status, "quote": cmd_quote, "positions": cmd_positions,
+        "send": cmd_send, "close": cmd_close, "stop": cmd_stop, "resume": cmd_resume, "sync": cmd_sync,
+    }
+    try:
+        return handlers[args.cmd](args)
+    except (BridgeError, ticket.TicketError) as e:
+        print("bridge.py: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
