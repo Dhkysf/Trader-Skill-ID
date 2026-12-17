@@ -1,0 +1,814 @@
+#!/usr/bin/env python3
+"""Forex auto-trading runner (DEMO ONLY) using the existing Trader-Skill-ID pipeline.
+
+Not financial advice. Demo accounts only; never places live orders.
+"""
+
+import argparse
+import ctypes
+import datetime
+import gzip
+import json
+import os
+import statistics
+import sys
+import time
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_SKILLS = os.path.dirname(_HERE)
+for _sub in (
+    "trader-core", "trader-entry", "trader-exit", "trader-timemachine",
+    "trader-budget", "trader-risk", "trader-broker", "trader-journal",
+):
+    _p = os.path.join(_SKILLS, _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
+import market       # noqa: E402
+import quant        # noqa: E402
+import entry        # noqa: E402
+import exit as exit_mod  # noqa: E402
+import timemachine  # noqa: E402
+import size         # noqa: E402
+import check        # noqa: E402
+import ticket       # noqa: E402
+import journal      # noqa: E402
+import bridge       # noqa: E402
+
+
+class AutotradeError(Exception):
+    pass
+
+
+DEFAULT_CONFIG_PATH = "trader/config.json"
+DEFAULT_STATE_PATH = "trader/state/broker.json"
+DEFAULT_PORTFOLIO_PATH = "trader/portfolio.json"
+DEFAULT_PRICES_PATH = "trader/prices.json"
+DEFAULT_LOG_PATH = "trader/state/autotrade.jsonl"
+DEFAULT_AT_STATE_PATH = "trader/state/autotrade_state.json"
+DEFAULT_LOCK_PATH = "trader/state/autotrade.lock"
+DEFAULT_BLACKOUT_PATH = "trader/state/blackout.json"
+DEFAULT_WORK_DIR = "trader/autotrade"
+
+DEFAULT_EDGE_GATE = {"min_history_trades": 20, "min_psr": 0.80, "min_avg_r": 0.0}
+DEFAULT_AUTOTRADE = {
+    "enabled": False,
+    "mode": "dry_run",
+    "fresh_minutes": 5,
+    "max_trades_per_day": 2,
+    "cooldown_minutes_after_loss": 60,
+    "max_consecutive_losses": 3,
+    "edge_gate": dict(DEFAULT_EDGE_GATE),
+    "poll_seconds": 20,
+    "strategies": [],
+}
+
+
+# ---------------------------------------------------------------- time & I/O
+
+def _utc_now():
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
+
+
+def _fmt_utc(dt):
+    return dt.replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _fmt_wib(dt_utc):
+    return (dt_utc + datetime.timedelta(hours=7)).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%S+07:00")
+
+
+def _parse_utc(text):
+    if not text:
+        return None
+    s = str(text).strip()
+    if s.endswith("Z"):
+        s = s[:-1]
+    try:
+        dt = datetime.datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = (dt - dt.utcoffset()).replace(tzinfo=None)
+    return dt
+
+
+def _append_jsonl(path, row):
+    d = os.path.dirname(path)
+    if d:
+        os.makedirs(d, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(row, ensure_ascii=True) + "\n")
+
+
+def _log_event(log_path, now_utc, strategy, decision, reason, gates=None):
+    row = {
+        "time_utc": _fmt_utc(now_utc),
+        "time_wib": _fmt_wib(now_utc),
+        "strategy": strategy,
+        "decision": decision,
+        "reason": reason,
+    }
+    if gates is not None:
+        row["gates"] = gates
+    _append_jsonl(log_path, row)
+    return row
+
+
+# ---------------------------------------------------------------- lock file
+
+def _pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if os.name == "nt":
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong(0)
+            ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+            return bool(ok and code.value == STILL_ACTIVE)
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def acquire_lock(lock_path, now_utc):
+    if os.path.exists(lock_path):
+        try:
+            with open(lock_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            old_pid = data.get("pid")
+            if _pid_alive(old_pid):
+                raise AutotradeError(
+                    "another autotrade runner is already active (pid=%s, started=%s, lock=%s)"
+                    % (old_pid, data.get("started_utc", "?"), lock_path)
+                )
+        except (OSError, ValueError, TypeError):
+            pass
+    ticket.write_json(lock_path, {"pid": os.getpid(), "started_utc": _fmt_utc(now_utc)})
+
+
+def release_lock(lock_path):
+    try:
+        if os.path.exists(lock_path):
+            with open(lock_path, encoding="utf-8") as fh:
+                data = json.load(fh)
+            if data.get("pid") == os.getpid():
+                os.remove(lock_path)
+    except (OSError, ValueError):
+        pass
+
+
+# ---------------------------------------------------------------- config & startup guards
+
+def load_and_validate_config(config_path):
+    cfg = ticket.read_json(config_path, "config", required=True)
+    p = market.from_config(cfg)
+    if not market.is_fx(p):
+        raise AutotradeError("autotrade is forex-only (config market must be 'fx', got %r)" % p.get("id"))
+    raw_at = cfg.get("autotrade") or {}
+    if raw_at.get("enabled") is not True:
+        raise AutotradeError("autotrade.enabled must be true in %s" % config_path)
+    at = dict(DEFAULT_AUTOTRADE)
+    at.update(raw_at)
+    eg = dict(DEFAULT_EDGE_GATE)
+    eg.update(raw_at.get("edge_gate") or {})
+    at["edge_gate"] = eg
+    mode = str(at.get("mode") or "dry_run").strip().lower()
+    if mode not in ("dry_run", "demo"):
+        raise AutotradeError("autotrade.mode must be 'dry_run' or 'demo' (got %r); live is never allowed" % mode)
+    at["mode"] = mode
+    return cfg, p, at
+
+
+def check_bridge_ready(bdir, now_utc):
+    try:
+        scalars, positions, quotes, age = bridge.read_status(bdir, now_utc)
+    except bridge.BridgeError as e:
+        raise AutotradeError(str(e))
+    if scalars.get("terminal_trade_allowed") != "1" or scalars.get("ea_trade_allowed") != "1":
+        raise AutotradeError(
+            "algorithmic trading is disabled in MT5 (terminal=%s, ea=%s)"
+            % (scalars.get("terminal_trade_allowed"), scalars.get("ea_trade_allowed"))
+        )
+    return scalars, positions, quotes, age
+
+
+# ---------------------------------------------------------------- autotrade_state (one action per trigger)
+
+def _load_at_state(path):
+    doc = ticket.read_json(path, "autotrade state", required=False)
+    if not isinstance(doc, dict):
+        return {"acted": []}
+    doc.setdefault("acted", [])
+    return doc
+
+
+def _has_acted_trigger(at_state, strat_name, day_str, setup, trig_bar_time, side):
+    for rec in at_state.get("acted", []):
+        if (
+            rec.get("strategy") == strat_name
+            and rec.get("date") == day_str
+            and rec.get("trigger_bar_time") == trig_bar_time
+            and rec.get("side") == side
+        ):
+            return rec
+        if (
+            setup == "orb"
+            and rec.get("strategy") == strat_name
+            and rec.get("date") == day_str
+            and rec.get("decision") in ("sent", "filled", "placed", "unknown", "filled_price_pending")
+        ):
+            return rec
+    return None
+
+
+def _record_acted(at_state_path, at_state, strat_name, day_str, setup, trig_bar_time, side, decision, now_utc):
+    at_state.setdefault("acted", []).append({
+        "strategy": strat_name,
+        "date": day_str,
+        "setup": setup,
+        "trigger_bar_time": trig_bar_time,
+        "side": side,
+        "decision": decision,
+        "at_utc": _fmt_utc(now_utc),
+    })
+    ticket.write_json(at_state_path, at_state)
+
+
+# ---------------------------------------------------------------- global gates
+
+def _active_blackout(blackout_path, now_utc):
+    if not blackout_path or not os.path.exists(blackout_path):
+        return None
+    try:
+        with open(blackout_path, encoding="utf-8") as fh:
+            windows = json.load(fh)
+    except (OSError, ValueError) as e:
+        return "blackout.json unreadable: %s" % e
+    if not isinstance(windows, list):
+        return None
+    for w in windows:
+        if not isinstance(w, dict):
+            continue
+        s = _parse_utc(w.get("start_utc"))
+        e = _parse_utc(w.get("end_utc"))
+        if s and e and s <= now_utc <= e:
+            return w.get("reason") or "news/calendar blackout (%s..%s)" % (w.get("start_utc"), w.get("end_utc"))
+    return None
+
+
+def _unresolved_orders(state):
+    bad = []
+    for rec in (state or {}).get("orders", []):
+        if rec.get("status") in ("unknown", "placed", "filled_price_pending"):
+            bad.append("%s(%s)" % (rec.get("symbol", "?"), rec.get("status")))
+    return bad
+
+
+def _closed_trades_stats(state, cfg, p, today_str, now_utc, usdidr=None):
+    """Return (trades_today, realised_loss_today, consec_losses, last_loss_utc)."""
+    trades = journal.reconstruct_broker(state, cfg=cfg, p=p, usdidr=usdidr)
+    fill_times = []
+    for rec in (state or {}).get("orders", []):
+        if rec.get("status") == "filled" and rec.get("at"):
+            t = _parse_utc(rec.get("at"))
+            if t is not None:
+                fill_times.append((ticket.rec_day(rec), market.base_symbol(p, rec.get("symbol")), t))
+
+    realised_today = 0.0
+    for tr in trades:
+        if tr.get("close_date") == today_str:
+            realised_today += float(tr.get("pnl") or 0.0)
+
+    consec_losses = 0
+    for tr in reversed(trades):
+        if float(tr.get("pnl") or 0.0) < 0:
+            consec_losses += 1
+        else:
+            break
+
+    last_loss_utc = None
+    for tr in reversed(trades):
+        if float(tr.get("pnl") or 0.0) < 0:
+            cd = tr.get("close_date")
+            sym = tr.get("symbol")
+            for f_day, f_sym, f_utc in reversed(fill_times):
+                if f_day == cd and f_sym == sym:
+                    last_loss_utc = f_utc
+                    break
+            if last_loss_utc is None and cd:
+                try:
+                    last_loss_utc = datetime.datetime.strptime(cd, "%Y-%m-%d")
+                except ValueError:
+                    pass
+            break
+
+    done_today = 0
+    for rec in (state or {}).get("orders", []):
+        if ticket.rec_day(rec) == today_str and rec.get("status") in ("sent", "placed", "filled", "unknown", "filled_price_pending"):
+            if rec.get("kind", "entry") != "exit":
+                done_today += 1
+    return done_today, max(0.0, -realised_today), consec_losses, last_loss_utc
+
+
+def check_global_gates(cfg, p, at, bdir, state, now_utc, today_str, blackout_path, usdidr=None):
+    """Return (ok, reason, gates_dict)."""
+    stop_path = os.path.join(bdir, "STOP")
+    if os.path.isfile(stop_path):
+        return False, "STOP file present in %s" % bdir, {"stop_file": True}
+
+    bo = _active_blackout(blackout_path, now_utc)
+    if bo:
+        return False, "blackout active: %s" % bo, {"blackout": bo}
+
+    try:
+        scalars, positions, quotes, age = check_bridge_ready(bdir, now_utc)
+    except AutotradeError as e:
+        return False, str(e), {"bridge_ok": False}
+
+    if scalars.get("stopped") == "1":
+        return False, "EA reports stopped=1", {"stopped": 1}
+
+    unresolved = _unresolved_orders(state)
+    if unresolved:
+        return False, "unresolved orders pending sync: %s" % ", ".join(unresolved), {"unresolved": unresolved}
+
+    max_pos = int(at.get("max_positions") or 1)
+    if len(positions) >= max_pos:
+        return False, "open position(s) already active (%d >= %d)" % (len(positions), max_pos), {"open_positions": len(positions)}
+
+    trades_today, loss_today, consec_losses, last_loss_utc = _closed_trades_stats(
+        state, cfg, p, today_str, now_utc, usdidr=usdidr
+    )
+    max_trades = int(at.get("max_trades_per_day") or 2)
+    if trades_today >= max_trades:
+        return False, "max_trades_per_day reached (%d >= %d)" % (trades_today, max_trades), {"trades_today": trades_today}
+
+    max_consec = int(at.get("max_consecutive_losses") or 3)
+    if consec_losses >= max_consec:
+        return False, "max_consecutive_losses reached (%d >= %d)" % (consec_losses, max_consec), {"consecutive_losses": consec_losses}
+
+    cooldown_min = float(at.get("cooldown_minutes_after_loss") or 60)
+    if last_loss_utc is not None and cooldown_min > 0:
+        mins_since_loss = (now_utc - last_loss_utc).total_seconds() / 60.0
+        if mins_since_loss < cooldown_min:
+            return False, "cooldown after loss (%.1fm < %.0fm)" % (mins_since_loss, cooldown_min), {"cooldown_rem_min": round(cooldown_min - mins_since_loss, 1)}
+
+    max_daily = ticket._f(cfg.get("max_daily_loss"))
+    if max_daily is not None and max_daily > 0 and loss_today >= max_daily - 1e-9:
+        return False, "max_daily_loss reached (%.2f >= %.2f)" % (loss_today, max_daily), {"loss_today": loss_today}
+
+    gates = {
+        "heartbeat_age_s": round(age, 1),
+        "open_positions": len(positions),
+        "trades_today": trades_today,
+        "loss_today": round(loss_today, 2),
+        "consecutive_losses": consec_losses,
+    }
+    return True, "ok", gates
+
+
+# ---------------------------------------------------------------- chart & session helpers
+
+def _slice_chart_to_now(raw_text, now_utc):
+    """Filter Yahoo chart JSON bars to <= now_utc (for offline/replay no-lookahead)."""
+    doc = json.loads(raw_text)
+    res = doc["chart"]["result"][0]
+    ts_list = res.get("timestamp") or []
+    now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+    # Bar at timestamp t closes at t + 300; only include bars that have closed by now_utc
+    keep_idx = [i for i, t in enumerate(ts_list) if int(t) + 300 <= now_ts]
+    res["timestamp"] = [ts_list[i] for i in keep_idx]
+    ind = (res.get("indicators") or {}).get("quote") or []
+    if ind:
+        q = ind[0]
+        for k in ("open", "high", "low", "close", "volume"):
+            if k in q and isinstance(q[k], list):
+                q[k] = [q[k][i] for i in keep_idx]
+    return json.dumps(doc)
+
+
+def _fetch_chart_raw(sym, p, offline_dir=None, now_utc=None):
+    if offline_dir:
+        try:
+            raw = timemachine.read_offline(offline_dir, sym, p=p)
+        except timemachine.TMError:
+            cand = None
+            if os.path.isdir(offline_dir):
+                for fn in sorted(os.listdir(offline_dir)):
+                    if fn.upper().startswith(sym.upper()) and (fn.endswith(".json") or fn.endswith(".json.gz")):
+                        cand = os.path.join(offline_dir, fn)
+                        break
+            if not cand:
+                raise AutotradeError("no offline fixture for %s in %s" % (sym, offline_dir))
+            if cand.endswith(".gz"):
+                with gzip.open(cand, "rt", encoding="utf-8") as fh:
+                    raw = fh.read()
+            else:
+                with open(cand, encoding="utf-8") as fh:
+                    raw = fh.read()
+        if now_utc is not None:
+            raw = _slice_chart_to_now(raw, now_utc)
+        return raw
+    return timemachine.fetch_chart(sym, p=p)
+
+
+def _has_closed_bar(chart, expected_bar_start_ts):
+    return any(int(b.get("t", 0)) == expected_bar_start_ts for b in chart.get("bars", []))
+
+
+def _in_strategy_window(p, cfg, strat, now_utc):
+    local = market.to_local(p, now_utc)
+    day = local.date()
+    if not market.is_trading_day(p, day) and not market.trading_day_window(p, day):
+        return False, "market closed"
+    sess_name = strat.get("session")
+    if sess_name and p.get("orb_sessions"):
+        try:
+            so = market.orb_session_open(p, sess_name, day)
+        except ValueError as e:
+            return False, str(e)
+        if local < so:
+            return False, "before %s session open (%s)" % (sess_name, so.strftime("%H:%M"))
+    after_str = cfg.get("no_entries_after") or (p.get("defaults") or {}).get("no_entries_after")
+    if after_str:
+        hm = bridge._parse_hhmm(after_str)
+        if hm is not None:
+            cutoff = datetime.datetime.combine(day, datetime.time(hm // 60, hm % 60))
+            if local >= cutoff:
+                return False, "at/after no_entries_after (%s)" % after_str
+    return True, "ok"
+
+
+# ---------------------------------------------------------------- stop, edge gate, approval
+
+def resolve_stop_rule(strat, side):
+    setup = str(strat.get("setup") or "orb").lower()
+    raw = strat.get("stop")
+    if not raw:
+        if setup == "orb":
+            raw = "or-opposite"
+        elif setup == "range":
+            return None, "range-default"
+        else:
+            return None, "setup-default"
+    if str(raw).strip().lower() == "or-opposite":
+        resolved = "or-high" if side == "sell" else "or-low"
+        return resolved, resolved
+    return str(raw), str(raw)
+
+
+def evaluate_edge_gate(tm_doc, edge_cfg):
+    hist = tm_doc.get("history") or {}
+    trades = hist.get("trades") or []
+    n = len(trades)
+    min_n = int(edge_cfg.get("min_history_trades", 20))
+    min_psr = float(edge_cfg.get("min_psr", 0.80))
+    min_avg_r = float(edge_cfg.get("min_avg_r", 0.0))
+
+    if n < min_n:
+        return False, "edge gate: history trades %d < %d" % (n, min_n), {"history_trades": n}
+    rs = [float(t["R"] if "R" in t else t["r"]) for t in trades if t.get("R") is not None or t.get("r") is not None]
+    if len(rs) < min_n:
+        return False, "edge gate: R-multiple trades %d < %d" % (len(rs), min_n), {"history_trades": len(rs)}
+    avg_r = statistics.mean(rs)
+    sr = quant.sharpe(rs)
+    sk = quant.sample_skew(rs)
+    ku = quant.raw_kurtosis(rs)
+    psr_val = quant.psr(sr, len(rs), sk, ku, benchmark=0.0) if sr is not None else 0.0
+    if psr_val is None:
+        psr_val = 0.0
+    metrics = {"history_trades": len(rs), "psr": round(psr_val, 4), "avg_r": round(avg_r, 4)}
+    if avg_r <= min_avg_r:
+        return False, "edge gate: avg R %.3f <= %.3f (n=%d, PSR %.3f)" % (avg_r, min_avg_r, len(rs), psr_val), metrics
+    if psr_val < min_psr:
+        return False, "edge gate: PSR %.3f < %.3f (n=%d, avg R %.3f)" % (psr_val, min_psr, len(rs), avg_r), metrics
+    return True, "ok", metrics
+
+
+def _write_autotrade_approval(state_path, order, cfg, p, rv, now_utc, today_str, strat_name, reasons):
+    state = ticket.load_state(state_path)
+    loss, stop = ticket.max_loss(order, p=p, cfg=cfg, rv=rv)
+    plain_s = ticket.plain(order, p=p, cfg=cfg, rv=rv)
+    setup = (order.get("plan") or {}).get("setup") or order.get("setup")
+    rec = {
+        "at": ticket.local_iso(now_utc, p=p),
+        "date": today_str,
+        "index": 1,
+        "fingerprint": ticket.fingerprint(order),
+        "symbol": market.base_symbol(p, order.get("symbol")),
+        "side": order.get("side"),
+        "qty": order.get("qty"),
+        "kind": ticket.kind_of(order, rv),
+        "max_loss": loss,
+        "stop": stop,
+        "plain": plain_s,
+        "status": "approved",
+        "reply": "yes",
+        "approved_by": "autotrade",
+        "strategy": strat_name,
+        "reasons": reasons,
+        "paper": bool(cfg.get("paper", True)),
+        "broker": "mt5-demo",
+    }
+    if setup:
+        rec["setup"] = setup
+    state.setdefault("orders", []).append(rec)
+    ticket.write_json(state_path, state)
+    return rec
+
+
+# ---------------------------------------------------------------- single cycle
+
+def run_cycle(
+    cfg, p, at, bdir, now_utc, expected_bar_start_ts,
+    config_path=DEFAULT_CONFIG_PATH,
+    state_path=DEFAULT_STATE_PATH,
+    portfolio_path=DEFAULT_PORTFOLIO_PATH,
+    prices_path=DEFAULT_PRICES_PATH,
+    log_path=DEFAULT_LOG_PATH,
+    at_state_path=DEFAULT_AT_STATE_PATH,
+    blackout_path=DEFAULT_BLACKOUT_PATH,
+    work_dir=DEFAULT_WORK_DIR,
+    offline_dir=None,
+    usdidr=None,
+):
+    """Run one evaluation cycle across enabled strategies. Returns list of logged events."""
+    events = []
+    today_str = market.to_local(p, now_utc).date().isoformat()
+    state = ticket.load_state(state_path)
+    at_state = _load_at_state(at_state_path)
+    mode = at["mode"]
+    fresh_min = int(at.get("fresh_minutes") or 5)
+    edge_cfg = at.get("edge_gate") or DEFAULT_EDGE_GATE
+    strategies = [s for s in (at.get("strategies") or []) if s.get("enabled", True)]
+
+    ok_global, global_why, global_gates = check_global_gates(
+        cfg, p, at, bdir, state, now_utc, today_str, blackout_path, usdidr=usdidr
+    )
+
+    chart_cache = {}
+    for strat in strategies:
+        sname = strat.get("name") or strat.get("symbol") or "unnamed"
+        try:
+            in_win, win_why = _in_strategy_window(p, cfg, strat, now_utc)
+            if not in_win:
+                continue
+
+            sym = market.base_symbol(p, strat["symbol"])
+            if sym not in chart_cache:
+                raw_text = _fetch_chart_raw(sym, p, offline_dir=offline_dir, now_utc=now_utc if offline_dir else None)
+                chart = entry.parse_chart(raw_text, sym, p=p)
+                chart_cache[sym] = (raw_text, chart)
+            raw_text, chart = chart_cache[sym]
+
+            if not _has_closed_bar(chart, expected_bar_start_ts):
+                events.append(_log_event(
+                    log_path, now_utc, sname, "skip",
+                    "data late: expected 5m bar %d not yet in feed" % expected_bar_start_ts,
+                ))
+                continue
+
+            setup = str(strat.get("setup") or "orb").lower()
+            ev = entry.evaluate(
+                chart, now_utc,
+                setup=setup,
+                or_minutes=int(strat.get("or_minutes") or 15),
+                interval="5m",
+                side=strat.get("side", "auto"),
+                session_name=strat.get("session"),
+                cfg=cfg, p=p,
+                fresh_min=fresh_min,
+            )
+            if ev.get("status") != "triggered":
+                events.append(_log_event(log_path, now_utc, sname, "skip", ev.get("reason") or ev.get("status", "waiting")))
+                continue
+
+            mins_since = int(ev.get("minutes_since") or 0)
+            if mins_since > fresh_min:
+                events.append(_log_event(
+                    log_path, now_utc, sname, "skip",
+                    "stale trigger: %d min old > fresh_minutes %d" % (mins_since, fresh_min),
+                    gates={"minutes_since": mins_since, "fresh_minutes": fresh_min},
+                ))
+                continue
+
+            trig = ev["trigger"]
+            trig_bar_time = trig.get("bar_start") or trig.get("time") or str(trig.get("bar_index"))
+            side = ev.get("side", "buy")
+            prior_act = _has_acted_trigger(at_state, sname, today_str, setup, trig_bar_time, side)
+            if prior_act:
+                events.append(_log_event(
+                    log_path, now_utc, sname, "skip",
+                    "already acted on trigger %s (%s, %s)" % (trig_bar_time, side, prior_act.get("decision")),
+                ))
+                continue
+
+            if not ok_global:
+                events.append(_log_event(log_path, now_utc, sname, "refused", global_why, gates=global_gates))
+                continue
+
+            os.makedirs(work_dir, exist_ok=True)
+            entry_path = os.path.join(work_dir, "entry.json")
+            plan_path = os.path.join(work_dir, "plan.json")
+            orders_path = os.path.join(work_dir, "orders.json")
+            risk_path = os.path.join(work_dir, "risk.json")
+
+            edoc = entry.entry_doc(ev, now_utc)
+            entry.write_json(entry_path, edoc)
+
+            stop_arg, stop_label = resolve_stop_rule(strat, side)
+            target_arg = strat.get("target") or "2R"
+            exit_args = argparse.Namespace(
+                from_path=entry_path, symbol=None, entry=None, or_high=None, or_low=None,
+                or_minutes=None, setup=None, date=None, time=None, entry_bar=None,
+                interval=None, side=None, stop=stop_arg, target=target_arg,
+                flat_by=None, prev_close=None, config=config_path,
+                offline=offline_dir, now=_fmt_utc(now_utc),
+            )
+            plan, _ = exit_mod.build_plan(exit_args, now_utc)
+            ticket.write_json(plan_path, plan)
+
+            tm_doc = timemachine.time_machine(raw_text, plan, now_utc, replays=2000, seed=19, p=p)
+            ok_edge, edge_why, edge_metrics = evaluate_edge_gate(tm_doc, edge_cfg)
+            if not ok_edge:
+                events.append(_log_event(log_path, now_utc, sname, "refused", edge_why, gates=edge_metrics))
+                continue
+
+            size_cfg = dict(cfg)
+            max_vol = ticket._f(at.get("max_volume"))
+            if max_vol is not None:
+                cur_max = ticket._f(size_cfg.get("max_lots"))
+                size_cfg["max_lots"] = min(cur_max, max_vol) if cur_max is not None else max_vol
+
+            portfolio = ticket.read_json(portfolio_path, "portfolio", required=False)
+            cash = portfolio.get("cash") if isinstance(portfolio, dict) else None
+            sized = size.size_trade(plan, size_cfg, cash=cash, today=today_str, usdidr=usdidr)
+            if sized.get("qty", 0) <= 0:
+                events.append(_log_event(log_path, now_utc, sname, "refused", "sized qty <= 0", gates=edge_metrics))
+                continue
+
+            order = size.bracket_order(sized)
+            size.write_orders(orders_path, [order], cfg, source="autotrade:%s" % sname, now_utc=now_utc)
+
+            pdoc = ticket.read_json(prices_path, "prices", required=False) or {}
+            prices, ptimes = check.load_prices(pdoc, p=p)
+            prev_closes = check.load_prev_closes(pdoc, p=p)
+            risk_res = check.check(
+                [order], cfg, portfolio=portfolio, prices=prices, state=state,
+                today=today_str, now=now_utc, price_times=ptimes, prev_closes=prev_closes, usdidr=usdidr,
+            )
+            risk_doc = dict(risk_res, date=today_str, checked_at=_fmt_utc(now_utc))
+            ticket.write_json(risk_path, risk_doc)
+            rv = risk_res["results"][0]
+            if rv.get("verdict") != "PASS":
+                why = "trader-risk BLOCK: %s" % "; ".join(rv.get("reasons") or [])
+                events.append(_log_event(log_path, now_utc, sname, "refused", why, gates=edge_metrics))
+                continue
+
+            gate_summary = dict(global_gates)
+            gate_summary.update(edge_metrics)
+            gate_summary.update({
+                "stop_rule": stop_label,
+                "qty": order.get("qty"),
+                "minutes_since": mins_since,
+            })
+
+            if mode == "dry_run":
+                _record_acted(at_state_path, at_state, sname, today_str, setup, trig_bar_time, side, "dry_run", now_utc)
+                reason = "dry_run %s %s %s (stop=%s, PSR=%.2f, avgR=%.3f, n=%d)" % (
+                    side, order.get("qty"), sym, stop_label,
+                    edge_metrics["psr"], edge_metrics["avg_r"], edge_metrics["history_trades"],
+                )
+                events.append(_log_event(log_path, now_utc, sname, "dry_run", reason, gates=gate_summary))
+                continue
+
+            _write_autotrade_approval(
+                state_path, order, cfg, p, rv, now_utc, today_str, sname, gate_summary
+            )
+            send_args = argparse.Namespace(
+                config=config_path, bridge_dir=bdir, now=_fmt_utc(now_utc),
+                orders=orders_path, risk=risk_path, state=state_path, portfolio=portfolio_path,
+                index=1, deviation=20, timeout=15.0, poll=0.2,
+            )
+            rc = bridge.cmd_send(send_args)
+            decision = "filled" if rc == 0 else "sent"
+            _record_acted(at_state_path, at_state, sname, today_str, setup, trig_bar_time, side, decision, now_utc)
+
+            sync_args = argparse.Namespace(
+                config=config_path, bridge_dir=bdir, now=_fmt_utc(now_utc),
+                state=state_path, portfolio=portfolio_path,
+            )
+            bridge.cmd_sync(sync_args)
+
+            reason = "%s %s %s %s (stop=%s, PSR=%.2f, avgR=%.3f, n=%d)" % (
+                decision, side, order.get("qty"), sym, stop_label,
+                edge_metrics["psr"], edge_metrics["avg_r"], edge_metrics["history_trades"],
+            )
+            events.append(_log_event(log_path, now_utc, sname, decision, reason, gates=gate_summary))
+            # One send per cycle; refresh global state
+            ok_global = False
+            global_why = "order sent this cycle"
+        except Exception as e:
+            events.append(_log_event(log_path, now_utc, sname, "error", "%s: %s" % (type(e).__name__, e)))
+
+    return events
+
+
+# ---------------------------------------------------------------- CLI commands
+
+def cmd_run(a):
+    cfg, p, at = load_and_validate_config(a.config)
+    bdir = bridge._resolve_bridge_dir(a.bridge_dir, cfg)
+    now_utc = _utc_now()
+    check_bridge_ready(bdir, now_utc)
+    acquire_lock(a.lock, now_utc)
+    try:
+        sync_args = argparse.Namespace(
+            config=a.config, bridge_dir=bdir, now=_fmt_utc(now_utc),
+            state=a.state, portfolio=a.portfolio,
+        )
+        bridge.cmd_sync(sync_args)
+        _, positions, _, _ = check_bridge_ready(bdir, now_utc)
+        _log_event(
+            a.log, now_utc, "runner", "start",
+            "started mode=%s strategies=%d positions=%d" % (
+                at["mode"], len([s for s in at.get("strategies", []) if s.get("enabled", True)]), len(positions)
+            ),
+        )
+        poll_sec = max(1, int(at.get("poll_seconds") or 20))
+        if a.once:
+            now_utc = _utc_now()
+            now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+            bar_start = (now_ts // 300) * 300 - 300
+            run_cycle(
+                cfg, p, at, bdir, now_utc, bar_start,
+                config_path=a.config, state_path=a.state, portfolio_path=a.portfolio,
+                prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
+                blackout_path=a.blackout, work_dir=a.work_dir,
+            )
+            return 0
+
+        acted_bars = set()
+        while True:
+            now_utc = _utc_now()
+            now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+            bar_close = (now_ts // 300) * 300
+            offset = now_ts - bar_close
+            bar_start = bar_close - 300
+            if 10 <= offset <= 60 and bar_start not in acted_bars:
+                evs = run_cycle(
+                    cfg, p, at, bdir, now_utc, bar_start,
+                    config_path=a.config, state_path=a.state, portfolio_path=a.portfolio,
+                    prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
+                    blackout_path=a.blackout, work_dir=a.work_dir,
+                )
+                if not any(e.get("decision") == "skip" and str(e.get("reason", "")).startswith("data late:") for e in evs):
+                    acted_bars.add(bar_start)
+            time.sleep(poll_sec)
+    except KeyboardInterrupt:
+        _log_event(a.log, _utc_now(), "runner", "stop", "stopped by KeyboardInterrupt")
+        return 0
+    finally:
+        release_lock(a.lock)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Forex auto-trading runner (DEMO ONLY, trader-autotrade).")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_run = sub.add_parser("run", help="Run the demo-only autotrade loop")
+    p_run.add_argument("--once", action="store_true", help="Run a single cycle and exit")
+    p_run.add_argument("--config", default=DEFAULT_CONFIG_PATH)
+    p_run.add_argument("--bridge-dir", default=None)
+    p_run.add_argument("--state", default=DEFAULT_STATE_PATH)
+    p_run.add_argument("--portfolio", default=DEFAULT_PORTFOLIO_PATH)
+    p_run.add_argument("--prices", default=DEFAULT_PRICES_PATH)
+    p_run.add_argument("--log", default=DEFAULT_LOG_PATH)
+    p_run.add_argument("--at-state", default=DEFAULT_AT_STATE_PATH)
+    p_run.add_argument("--lock", default=DEFAULT_LOCK_PATH)
+    p_run.add_argument("--blackout", default=DEFAULT_BLACKOUT_PATH)
+    p_run.add_argument("--work-dir", default=DEFAULT_WORK_DIR)
+    p_run.set_defaults(func=cmd_run)
+
+    a = ap.parse_args(argv)
+    try:
+        return a.func(a)
+    except AutotradeError as e:
+        print("autotrade.py: %s" % e, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

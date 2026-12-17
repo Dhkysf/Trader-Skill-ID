@@ -711,5 +711,248 @@ class AutotradeTests(unittest.TestCase):
             self.assertEqual(os.listdir(os.path.join(bdir, "inbox")), [])
 
 
+import datetime
+from _load import ROOT
+autotrade = load("trader-autotrade", "autotrade")
+
+
+class AutotradeRunnerTests(unittest.TestCase):
+    def _seed_at_ws(self, ws, bdir, mode="dry_run", extra_at=None, extra_cfg=None):
+        cfg_path = os.path.join(ROOT, "skills", "trader-budget", "config.fx.example.json")
+        with open(cfg_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        cfg["account_currency"] = "USD"
+        cfg["budget"] = 1000.0
+        cfg["max_loss_per_trade"] = 20.0
+        cfg["max_daily_loss"] = 50.0
+        cfg["autotrade"]["enabled"] = True
+        cfg["autotrade"]["mode"] = mode
+        cfg["autotrade"]["bridge_dir"] = bdir
+        if extra_at:
+            cfg["autotrade"].update(extra_at)
+        if extra_cfg:
+            cfg.update(extra_cfg)
+        os.makedirs(os.path.join(ws, "trader", "state"), exist_ok=True)
+        cpath = os.path.join(ws, "trader", "config.json")
+        with open(cpath, "w", encoding="utf-8") as fh:
+            json.dump(cfg, fh, indent=2)
+        return cpath, cfg
+
+    def test_cli_cannot_override_dry_run_mode(self):
+        with self.assertRaises(SystemExit) as ctx:
+            autotrade.main(["run", "--mode", "demo"])
+        self.assertNotEqual(ctx.exception.code, 0)
+
+    def test_lock_refuses_second_runner_while_pid_alive(self):
+        with tempfile.TemporaryDirectory() as ws:
+            lock_path = os.path.join(ws, "autotrade.lock")
+            now = datetime.datetime(2026, 11, 26, 8, 20, 15)
+            autotrade.acquire_lock(lock_path, now)
+            try:
+                with self.assertRaises(autotrade.AutotradeError) as ctx:
+                    autotrade.acquire_lock(lock_path, now)
+                self.assertIn("already active", str(ctx.exception))
+            finally:
+                autotrade.release_lock(lock_path)
+            self.assertFalse(os.path.exists(lock_path))
+
+    def test_late_data_skips_without_evaluating_older_bar(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, cfg = self._seed_at_ws(ws, bdir)
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:25:15Z")
+            p = market.load("fx")
+            at = autotrade.load_and_validate_config(cpath)[2]
+            now_utc = datetime.datetime(2026, 11, 26, 8, 25, 15)
+            # Ask for a future bar_start that is not in the fixture
+            missing_bar_start = int(datetime.datetime(2026, 11, 26, 8, 20, 0, tzinfo=datetime.timezone.utc).timestamp()) + 86400 * 30
+            log_path = os.path.join(ws, "trader", "state", "autotrade.jsonl")
+            evs = autotrade.run_cycle(
+                cfg, p, at, bdir, now_utc, missing_bar_start,
+                config_path=cpath,
+                state_path=os.path.join(ws, "trader", "state", "broker.json"),
+                portfolio_path=os.path.join(ws, "trader", "portfolio.json"),
+                prices_path=os.path.join(ws, "trader", "prices.json"),
+                log_path=log_path,
+                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
+                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
+                work_dir=os.path.join(ws, "trader", "autotrade"),
+                offline_dir=os.path.join(ROOT, "tests", "fixtures", "fx"),
+            )
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0]["decision"], "skip")
+            self.assertIn("data late", evs[0]["reason"])
+
+    def test_stale_trigger_skipped(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, cfg = self._seed_at_ws(ws, bdir, extra_at={"fresh_minutes": 5})
+            ea = FakeEA(bdir)
+            # Trigger on 2026-11-26 is at 08:20 UTC; at 08:30:15 UTC it is 10 min old > 5
+            ea.write_status(time_utc="2026-11-26T08:30:15Z")
+            p = market.load("fx")
+            at = autotrade.load_and_validate_config(cpath)[2]
+            now_utc = datetime.datetime(2026, 11, 26, 8, 30, 15)
+            bar_start = int(datetime.datetime(2026, 11, 26, 8, 25, 0, tzinfo=datetime.timezone.utc).timestamp())
+            evs = autotrade.run_cycle(
+                cfg, p, at, bdir, now_utc, bar_start,
+                config_path=cpath,
+                state_path=os.path.join(ws, "trader", "state", "broker.json"),
+                portfolio_path=os.path.join(ws, "trader", "portfolio.json"),
+                prices_path=os.path.join(ws, "trader", "prices.json"),
+                log_path=os.path.join(ws, "trader", "state", "autotrade.jsonl"),
+                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
+                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
+                work_dir=os.path.join(ws, "trader", "autotrade"),
+                offline_dir=os.path.join(ROOT, "tests", "fixtures", "fx"),
+            )
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0]["decision"], "skip")
+            self.assertIn("stale trigger", evs[0]["reason"])
+
+    def test_edge_gate_refuses_high_min_psr(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, cfg = self._seed_at_ws(ws, bdir, extra_at={"edge_gate": {"min_history_trades": 20, "min_psr": 0.999, "min_avg_r": 0.0}})
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:20:15Z")
+            p = market.load("fx")
+            at = autotrade.load_and_validate_config(cpath)[2]
+            now_utc = datetime.datetime(2026, 11, 26, 8, 20, 15)
+            bar_start = int(datetime.datetime(2026, 11, 26, 8, 15, 0, tzinfo=datetime.timezone.utc).timestamp())
+            evs = autotrade.run_cycle(
+                cfg, p, at, bdir, now_utc, bar_start,
+                config_path=cpath,
+                state_path=os.path.join(ws, "trader", "state", "broker.json"),
+                portfolio_path=os.path.join(ws, "trader", "portfolio.json"),
+                prices_path=os.path.join(ws, "trader", "prices.json"),
+                log_path=os.path.join(ws, "trader", "state", "autotrade.jsonl"),
+                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
+                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
+                work_dir=os.path.join(ws, "trader", "autotrade"),
+                offline_dir=os.path.join(ROOT, "tests", "fixtures", "fx"),
+            )
+            self.assertEqual(len(evs), 1)
+            self.assertEqual(evs[0]["decision"], "refused")
+            self.assertIn("edge gate", evs[0]["reason"])
+            self.assertIn("0.999"[:4], evs[0]["reason"])
+
+    def test_global_gates_block_send(self):
+        p = market.load("fx")
+        now_utc = datetime.datetime(2026, 11, 26, 8, 20, 15)
+        today_str = market.to_local(p, now_utc).date().isoformat()
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, cfg = self._seed_at_ws(ws, bdir, mode="demo")
+            at = autotrade.load_and_validate_config(cpath)[2]
+            ea = FakeEA(bdir)
+            bo_path = os.path.join(ws, "trader", "state", "blackout.json")
+
+            # 1. Stale heartbeat
+            ea.write_status(time_utc="2026-11-26T08:19:00Z")
+            ok, why, _ = autotrade.check_global_gates(cfg, p, at, bdir, {"orders": []}, now_utc, today_str, bo_path)
+            self.assertFalse(ok)
+            self.assertIn("stale", why)
+
+            # Fresh heartbeat from here
+            ea.write_status(time_utc="2026-11-26T08:20:10Z")
+
+            # 2. STOP file
+            with open(os.path.join(bdir, "STOP"), "w") as fh:
+                fh.write("STOP\n")
+            ok, why, _ = autotrade.check_global_gates(cfg, p, at, bdir, {"orders": []}, now_utc, today_str, bo_path)
+            self.assertFalse(ok)
+            self.assertIn("STOP", why)
+            os.remove(os.path.join(bdir, "STOP"))
+
+            # 3. Blackout window
+            with open(bo_path, "w") as fh:
+                json.dump([{"start_utc": "2026-11-26T08:00:00Z", "end_utc": "2026-11-26T09:00:00Z", "reason": "FOMC"}], fh)
+            ok, why, _ = autotrade.check_global_gates(cfg, p, at, bdir, {"orders": []}, now_utc, today_str, bo_path)
+            self.assertFalse(ok)
+            self.assertIn("FOMC", why)
+            os.remove(bo_path)
+
+            # 4. Open position
+            ea.write_status(time_utc="2026-11-26T08:20:10Z", positions=((101, "EURUSD", "sell", 0.01, 1.055, 1.058, 1.049, 0.0),))
+            ok, why, _ = autotrade.check_global_gates(cfg, p, at, bdir, {"orders": []}, now_utc, today_str, bo_path)
+            self.assertFalse(ok)
+            self.assertIn("open position", why)
+            ea.write_status(time_utc="2026-11-26T08:20:10Z")
+
+            # 5. Unresolved unknown order
+            ok, why, _ = autotrade.check_global_gates(cfg, p, at, bdir, {"orders": [{"symbol": "EURUSD", "status": "unknown"}]}, now_utc, today_str, bo_path)
+            self.assertFalse(ok)
+            self.assertIn("unresolved", why)
+
+            # 6. max_trades_per_day
+            state_max = {"orders": [
+                {"date": today_str, "symbol": "EURUSD", "side": "buy", "status": "filled", "qty": "0.01", "price": "1.05", "at": "2026-11-26T05:00:00Z"},
+                {"date": today_str, "symbol": "EURUSD", "side": "sell", "status": "filled", "qty": "0.01", "price": "1.05", "at": "2026-11-26T05:10:00Z"},
+            ]}
+            ok, why, _ = autotrade.check_global_gates(cfg, p, at, bdir, state_max, now_utc, today_str, bo_path)
+            self.assertFalse(ok)
+            self.assertIn("max_trades_per_day", why)
+
+            # 7. Cooldown after loss (1 loss 10 min ago, cooldown=60)
+            at_cool = dict(at, max_trades_per_day=5)
+            state_loss = {"orders": [
+                {"date": today_str, "symbol": "EURUSD", "side": "buy", "status": "filled", "qty": "0.01", "price": "1.0500", "at": "2026-11-26T08:00:00Z"},
+                {"date": today_str, "symbol": "EURUSD", "side": "sell", "status": "filled", "qty": "0.01", "price": "1.0490", "at": "2026-11-26T08:10:00Z"},
+            ]}
+            ok, why, _ = autotrade.check_global_gates(cfg, p, at_cool, bdir, state_loss, now_utc, today_str, bo_path)
+            self.assertFalse(ok)
+            self.assertIn("cooldown", why)
+
+            # 8. Consecutive losses (3 losses, cooldown=0)
+            at_consec = dict(at, max_trades_per_day=10, cooldown_minutes_after_loss=0, max_consecutive_losses=3)
+            state_3l = {"orders": [
+                {"date": today_str, "symbol": "EURUSD", "side": "buy", "status": "filled", "qty": "0.01", "price": "1.0500", "at": "2026-11-26T04:00:00Z"},
+                {"date": today_str, "symbol": "EURUSD", "side": "sell", "status": "filled", "qty": "0.01", "price": "1.0490", "at": "2026-11-26T04:05:00Z"},
+                {"date": today_str, "symbol": "EURUSD", "side": "buy", "status": "filled", "qty": "0.01", "price": "1.0500", "at": "2026-11-26T04:10:00Z"},
+                {"date": today_str, "symbol": "EURUSD", "side": "sell", "status": "filled", "qty": "0.01", "price": "1.0490", "at": "2026-11-26T04:15:00Z"},
+                {"date": today_str, "symbol": "EURUSD", "side": "buy", "status": "filled", "qty": "0.01", "price": "1.0500", "at": "2026-11-26T04:20:00Z"},
+                {"date": today_str, "symbol": "EURUSD", "side": "sell", "status": "filled", "qty": "0.01", "price": "1.0490", "at": "2026-11-26T04:25:00Z"},
+            ]}
+            ok, why, _ = autotrade.check_global_gates(cfg, p, at_consec, bdir, state_3l, now_utc, today_str, bo_path)
+            self.assertFalse(ok)
+            self.assertIn("max_consecutive_losses", why)
+
+            # 9. Daily loss
+            at_dl = dict(at, max_trades_per_day=10, cooldown_minutes_after_loss=0, max_consecutive_losses=10)
+            cfg_dl = dict(cfg, max_daily_loss=0.5)
+            ok, why, _ = autotrade.check_global_gates(cfg_dl, p, at_dl, bdir, state_3l, now_utc, today_str, bo_path)
+            self.assertFalse(ok)
+            self.assertIn("max_daily_loss", why)
+
+    def test_strategy_exception_logged_and_loop_continues(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            strats = [
+                {"name": "bad-strat", "symbol": "BADPAIR", "setup": "orb", "session": "london", "enabled": True},
+                {"name": "eurusd-orb-london", "symbol": "EURUSD", "setup": "orb", "session": "london", "enabled": True},
+            ]
+            cpath, cfg = self._seed_at_ws(ws, bdir, extra_at={"strategies": strats})
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:20:15Z")
+            p = market.load("fx")
+            at = autotrade.load_and_validate_config(cpath)[2]
+            now_utc = datetime.datetime(2026, 11, 26, 8, 20, 15)
+            bar_start = int(datetime.datetime(2026, 11, 26, 8, 15, 0, tzinfo=datetime.timezone.utc).timestamp())
+            evs = autotrade.run_cycle(
+                cfg, p, at, bdir, now_utc, bar_start,
+                config_path=cpath,
+                state_path=os.path.join(ws, "trader", "state", "broker.json"),
+                portfolio_path=os.path.join(ws, "trader", "portfolio.json"),
+                prices_path=os.path.join(ws, "trader", "prices.json"),
+                log_path=os.path.join(ws, "trader", "state", "autotrade.jsonl"),
+                at_state_path=os.path.join(ws, "trader", "state", "autotrade_state.json"),
+                blackout_path=os.path.join(ws, "trader", "state", "blackout.json"),
+                work_dir=os.path.join(ws, "trader", "autotrade"),
+                offline_dir=os.path.join(ROOT, "tests", "fixtures", "fx"),
+            )
+            self.assertEqual(len(evs), 2)
+            self.assertEqual(evs[0]["strategy"], "bad-strat")
+            self.assertEqual(evs[0]["decision"], "error")
+            self.assertEqual(evs[1]["strategy"], "eurusd-orb-london")
+            self.assertEqual(evs[1]["decision"], "dry_run")
+
+
 if __name__ == "__main__":
     unittest.main()
