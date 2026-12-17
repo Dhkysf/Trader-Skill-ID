@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ## [Unreleased]
 
 ### Added
+- `trader-autotrade`: MT5 demo-only forex file bridge (`PROTOCOL.md`, `mql5/TraderSkillBridge.mq5`, `bridge.py`, `SKILL.md`) with `trader-risk` PASS + explicit `"yes"` gate, one-send-per-approval, ghost-order timeout/sync, broker `symbol_map`/`SymbolSuffix`, and DST `FlatTimeUTC` checks.
 - `trader-core/quant.py`: pure-Python stdlib quantitative statistics (skew, raw kurtosis, Sharpe, t-stat, PSR, expected max Sharpe, DSR, MinTRL, Kelly, drawdown, historical VaR/ES, profit factor, longest losing streak).
 - `trader-journal` (`journal.py stats`): FIFO trade reconstruction from `trader/state/broker.json` and CSV import (including `;` and Indonesian decimal commas) with edge-check verdict.
 - `trader-timemachine`: one-line PSR/MinTRL edge check after History when 10+ trades fired.

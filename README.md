@@ -34,6 +34,7 @@ Tidak ada order yang berjalan tanpa persetujuan Anda. Semua order selalu manual,
 | `/trader-budget` | Pengatur Modal | IDX, Forex | Menghitung ukuran lot sesuai batas rugi maksimal per transaksi. |
 | `/trader-risk` | Pemeriksa Risiko | IDX, Forex | Mengecek setiap order terhadap aturan Anda: PASS atau BLOCK dengan alasan. |
 | `/trader-broker` | Tiket Manual | IDX, Forex | Menampilkan tiket order manual, mencatat persetujuan "yes" dan hasil fill. |
+| `/trader-autotrade` | Bridge MT5 Demo | Forex | Mengirim order forex yang sudah disetujui `"yes"` ke MetaTrader 5 (khusus akun demo) via file bridge. |
 | `/trader-alerts` | Pengingat Harga | IDX, Forex | Berbunyi saat harga, stop, target, bel buka, atau waktu tutup tercapai. |
 | `/trader-journal` | Rekap & Uji Edge | IDX, Forex | Merekap transaksi tertutup (FIFO) atau CSV, lalu menguji edge (PSR/DSR/MinTRL) dan Kelly. |
 
@@ -151,6 +152,20 @@ Aturan pasar disimpan di `skills\trader-core\markets\`, bukan di dalam skrip:
 - **Batas ARA/ARB IDX**: di `skills\trader-core\markets\idx.json`, aturan saat ini berlaku sampai `valid_until` (`2026-12-31`, Peraturan II-A, Kep-00158/BEI/10-2026). Perbarui bagian `auto_rejection` jika BEI mengubah aturan.
 - **Hari libur IDX tahunan**: daftar `holidays` dan `calendar_years` (`[2026]`) di `skills\trader-core\markets\idx.json` perlu diperbarui setiap tahun sesuai pengumuman BEI.
 - **Profil Forex**: daftar pair, spread bawaan, dan aturan DST berada di `skills\trader-core\markets\fx.json`.
+
+## Bridge MT5 Demo (Forex)
+
+Khusus forex dan **hanya akun demo** (`ACCOUNT_TRADE_MODE_DEMO`). Persiapan di Windows:
+
+1. Di MT5, buka **File > Open Data Folder**, salin `skills\trader-autotrade\mql5\TraderSkillBridge.mq5` ke `MQL5\Experts\`.
+2. Buka MetaEditor (`F4`), compile `TraderSkillBridge.mq5` (`F7`, pastikan 0 error).
+3. Di MT5, buka **Tools > Options > Expert Advisors**, centang **Allow algorithmic trading**.
+4. Pasang EA ke satu chart (mis. `EURUSD` M5) dengan batas yang sama seperti `trader\config.json` (`AllowedSymbols`, `SymbolSuffix`, `MaxVolume`, `MaxPositions`, `DailyLossLimit`, `FlatTimeUTC`: `21:45` UTC musim dingin / `20:45` UTC musim panas).
+5. Centang **Save password** saat login ke akun MetaQuotes-Demo.
+6. Opsional: Task Scheduler Windows dapat menjalankan `terminal64.exe /config:"C:\path\to\start.ini"` dengan `[StartUp]` `Expert=TraderSkillBridge` (jangan pernah menaruh password di `start.ini`).
+7. Matikan mode sleep Windows selama sesi trading berlangsung.
+
+Di luar cakupan versi ini: loop keputusan otomatis (bagian 2), rem berita/kalender (bagian 3), akun live, dan VPS.
 
 ## Ketentuan penting
 

@@ -34,6 +34,7 @@ No order goes through until you say yes. Orders are always manual, with paper tr
 | `/trader-budget` | Budget Manager | IDX, Forex | Sizes lots to your budget and max loss per trade. |
 | `/trader-risk` | Risk Manager | IDX, Forex | Checks every order against your rules: PASS or BLOCK with reasons. |
 | `/trader-broker` | Order Executor | IDX, Forex | Renders manual order tickets and logs your explicit yes and fills. |
+| `/trader-autotrade` | MT5 Demo Bridge | Forex | Sends `"yes"`-approved forex orders to MetaTrader 5 (demo accounts only) via a local file bridge. |
 | `/trader-alerts` | Price Alerts | IDX, Forex | Rings when a price, stop, target, opening bell, or flat-by time hits. |
 | `/trader-journal` | Journal & Edge | IDX, Forex | Rebuilds closed trades (FIFO) or reads CSV, then runs PSR/DSR/MinTRL edge checks and Kelly. |
 
@@ -151,6 +152,20 @@ Market rules live in `skills\trader-core\markets\`, never hardcoded in scripts:
 - **IDX ARA/ARB bands**: in `skills\trader-core\markets\idx.json`, the current rule is valid until `valid_until` (`2026-12-31`, Peraturan II-A, Kep-00158/BEI/10-2026). Update `auto_rejection` when IDX changes the rule.
 - **Yearly IDX holidays**: update `holidays` and `calendar_years` (`[2026]`) in `skills\trader-core\markets\idx.json` each year.
 - **Forex profile**: update supported pairs, default spreads, and DST rules in `skills\trader-core\markets\fx.json`.
+
+## MT5 Demo Bridge (Forex)
+
+Forex only and **demo accounts only** (`ACCOUNT_TRADE_MODE_DEMO`). Windows setup:
+
+1. In MT5, open **File > Open Data Folder** and copy `skills\trader-autotrade\mql5\TraderSkillBridge.mq5` into `MQL5\Experts\`.
+2. Open MetaEditor (`F4`) and compile `TraderSkillBridge.mq5` (`F7`, 0 errors).
+3. In MT5, open **Tools > Options > Expert Advisors** and enable **Allow algorithmic trading**.
+4. Attach the EA to one chart (e.g. `EURUSD` M5) with limits matching `trader\config.json` (`AllowedSymbols`, `SymbolSuffix`, `MaxVolume`, `MaxPositions`, `DailyLossLimit`, `FlatTimeUTC`: `21:45` UTC winter / `20:45` UTC summer).
+5. Tick **Save password** when logging into your MetaQuotes-Demo account.
+6. Optional: Windows Task Scheduler can launch `terminal64.exe /config:"C:\path\to\start.ini"` with `[StartUp]` `Expert=TraderSkillBridge` (never put your password in `start.ini`).
+7. Keep Windows sleep turned **off** during trading sessions.
+
+Out of scope for this version: automatic decision loop (Part 2), news/calendar brake (Part 3), live accounts, and VPS.
 
 ## Fine print
 
