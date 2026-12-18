@@ -69,6 +69,7 @@ Scalar fields:
 - `stopped`: `0` | `1` (1 when `STOP` file is present)
 - `flat_time_utc`: EA `FlatTimeUTC` input (`HH:MM`)
 - `server_offset_sec`: trade server time minus UTC in seconds, rounded to nearest 15 min (e.g. `7200` or `10800`)
+- `ea_version`: EA version string matching `#property version` / `EA_VERSION` in `TraderSkillBridge.mq5` and `EA_VERSION` in `bridge.py` (bump all three together whenever `TraderSkillBridge.mq5` changes)
 
 Repeating lines:
 - `position=<ticket>,<symbol>,<side>,<volume>,<open_price>,<sl>,<tp>,<profit>` (only positions matching EA `MagicNumber`; `symbol` is broker symbol)

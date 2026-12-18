@@ -1358,6 +1358,110 @@ class AutotradeRunnerTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             self.assertIn("config --upgrade", err.getvalue())
 
+    def test_ea_version_matches_bridge_and_status_warns_on_old_or_missing(self):
+        import re
+        mq5_path = os.path.join(ROOT, "skills", "trader-autotrade", "mql5", "TraderSkillBridge.mq5")
+        with open(mq5_path, encoding="utf-8") as fh:
+            mq5_src = fh.read()
+        m_prop = re.search(r'#property\s+version\s+"([^"]+)"', mq5_src)
+        m_def = re.search(r'#define\s+EA_VERSION\s+"([^"]+)"', mq5_src)
+        self.assertIsNotNone(m_prop)
+        self.assertIsNotNone(m_def)
+        self.assertEqual(m_prop.group(1), bridge.EA_VERSION)
+        self.assertEqual(m_def.group(1), bridge.EA_VERSION)
+
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            _seed_workspace(ws, bdir)
+            ea = FakeEA(bdir)
+            # Matching version -> no version warning
+            ea.write_status(time_utc="2026-11-26T08:20:00Z")
+            with open(os.path.join(bdir, "status.txt"), "a", encoding="ascii") as fh:
+                fh.write("ea_version=%s\n" % bridge.EA_VERSION)
+            rc_ok, out_ok, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "status"])
+            self.assertEqual(rc_ok, 0)
+            self.assertIn("EA %s" % bridge.EA_VERSION, out_ok)
+            self.assertNotIn("install-ea", out_ok)
+
+            # Old version -> warns
+            ea.write_status(time_utc="2026-11-26T08:20:00Z")
+            with open(os.path.join(bdir, "status.txt"), "a", encoding="ascii") as fh:
+                fh.write("ea_version=1.00\n")
+            rc_old, out_old, _ = _run_bridge(ws, ["--now", "2026-11-26T08:20:02Z", "status"])
+            self.assertEqual(rc_old, 0)
+            self.assertIn("EA in MT5 is 1.00, this skill expects %s: run bridge.py install-ea" % bridge.EA_VERSION, out_old)
+
+    def test_install_ea_fake_appdata_compile_backup_restore_and_multi_terminal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            appdata = os.path.join(tmp, "AppData")
+            mt5_bin = os.path.join(tmp, "MT5Install")
+            os.makedirs(mt5_bin, exist_ok=True)
+            t1_exp = os.path.join(appdata, "MetaQuotes", "Terminal", "TERM1", "MQL5", "Experts")
+            os.makedirs(t1_exp, exist_ok=True)
+            with open(os.path.join(appdata, "MetaQuotes", "Terminal", "TERM1", "origin.txt"), "wb") as fh:
+                fh.write(mt5_bin.encode("utf-16"))
+
+            # Pre-existing EA to verify .mq5.bak and restore on compile failure
+            dst_mq5 = os.path.join(t1_exp, "TraderSkillBridge.mq5")
+            with open(dst_mq5, "w", encoding="utf-8") as fh:
+                fh.write("// old-good-ea\n")
+
+            # Fake metaeditor64.cmd writing UTF-16 log with 0 errors
+            me_cmd = os.path.join(mt5_bin, "metaeditor64.cmd")
+            with open(me_cmd, "w", encoding="ascii") as fh:
+                fh.write(
+                    "@echo off\n"
+                    "setlocal enabledelayedexpansion\n"
+                    "for %%a in (%*) do (\n"
+                    "  set arg=%%~a\n"
+                    "  if \"!arg:~0,5!\"==\"/log:\" set LOGF=!arg:~5!\n"
+                    ")\n"
+                    "python -c \"import sys; open(sys.argv[1],'wb').write('result: 0 errors, 0 warnings\\r\\n'.encode('utf-16'))\" \"!LOGF!\"\n"
+                )
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = bridge.install_ea(appdata=appdata, platform_name="nt")
+            self.assertEqual(rc, 0)
+            self.assertIn("Compiled. MT5 reloads an attached EA automatically", out.getvalue())
+            self.assertTrue(os.path.isfile(dst_mq5 + ".bak"))
+            with open(dst_mq5 + ".bak", encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "// old-good-ea\n")
+
+            # Fake metaeditor64.cmd writing UTF-16 log with 2 errors -> restores .bak and prints log path
+            with open(dst_mq5, "w", encoding="utf-8") as fh:
+                fh.write("// last-good-ea\n")
+            with open(me_cmd, "w", encoding="ascii") as fh:
+                fh.write(
+                    "@echo off\n"
+                    "setlocal enabledelayedexpansion\n"
+                    "for %%a in (%*) do (\n"
+                    "  set arg=%%~a\n"
+                    "  if \"!arg:~0,5!\"==\"/log:\" set LOGF=!arg:~5!\n"
+                    ")\n"
+                    "python -c \"import sys; open(sys.argv[1],'wb').write('TraderSkillBridge.mq5(10,1) : error 1: bad\\r\\nresult: 2 errors, 0 warnings\\r\\n'.encode('utf-16'))\" \"!LOGF!\"\n"
+                )
+            with self.assertRaises(bridge.BridgeError) as ctx:
+                bridge.install_ea(appdata=appdata, platform_name="nt")
+            self.assertIn("2 error(s)", str(ctx.exception))
+            self.assertIn("TraderSkillBridge.compile.log", str(ctx.exception))
+            with open(dst_mq5, encoding="utf-8") as fh:
+                self.assertEqual(fh.read(), "// last-good-ea\n")
+
+            # Second terminal -> requires --terminal
+            t2_exp = os.path.join(appdata, "MetaQuotes", "Terminal", "TERM2", "MQL5", "Experts")
+            os.makedirs(t2_exp, exist_ok=True)
+            with open(os.path.join(appdata, "MetaQuotes", "Terminal", "TERM2", "origin.txt"), "wb") as fh:
+                fh.write(mt5_bin.encode("utf-16"))
+            with self.assertRaises(bridge.BridgeError) as ctx2:
+                bridge.install_ea(appdata=appdata, platform_name="nt")
+            self.assertIn("--terminal", str(ctx2.exception))
+            self.assertIn("TERM1", str(ctx2.exception))
+            self.assertIn("TERM2", str(ctx2.exception))
+
+            # Non-Windows refused
+            with self.assertRaises(bridge.BridgeError):
+                bridge.install_ea(appdata=appdata, platform_name="posix")
+
 
 if __name__ == "__main__":
     unittest.main()

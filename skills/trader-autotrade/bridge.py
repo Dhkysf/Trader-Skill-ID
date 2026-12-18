@@ -11,8 +11,12 @@ import datetime
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
 import time
+
+EA_VERSION = "1.01"
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CORE = os.path.normpath(os.path.join(_HERE, "..", "trader-core"))
@@ -323,7 +327,11 @@ def cmd_status(a):
     ea_flat = scalars.get("flat_time_utc", "")
     diff = flat_time_diff_minutes(ea_flat, prof_utc)
 
-    print("MT5 Bridge Status (DEMO ONLY)")
+    ea_ver = scalars.get("ea_version") or "unknown"
+    print("MT5 Bridge Status (DEMO ONLY, EA %s)" % ea_ver)
+    if scalars.get("ea_version") != EA_VERSION:
+        print("  WARNING: EA in MT5 is %s, this skill expects %s: run bridge.py install-ea"
+              % (ea_ver, EA_VERSION))
     print("  Account: %s (%s) | mode=%s | balance=%s %s | equity=%s %s" % (
         scalars.get("login", "?"), scalars.get("server", "?"), scalars.get("trade_mode"),
         scalars.get("balance", "?"), scalars.get("currency", ""),
@@ -827,6 +835,127 @@ def cmd_resolve(a):
     return 0
 
 
+# ---------------------------------------------------------------- EA install & compile
+
+def _read_text_auto(path):
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        return raw.decode("utf-16", errors="replace")
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if b"\x00" in raw[:64]:
+        return raw.decode("utf-16-le", errors="replace")
+    return raw.decode("utf-8", errors="replace")
+
+
+def discover_mt5_terminals(appdata=None):
+    base_app = appdata if appdata is not None else os.environ.get("APPDATA")
+    if not base_app:
+        return []
+    term_root = os.path.join(base_app, "MetaQuotes", "Terminal")
+    if not os.path.isdir(term_root):
+        return []
+    found = []
+    for entry in sorted(os.listdir(term_root)):
+        data_dir = os.path.join(term_root, entry)
+        experts_dir = os.path.join(data_dir, "MQL5", "Experts")
+        origin_file = os.path.join(data_dir, "origin.txt")
+        if os.path.isdir(experts_dir) and os.path.isfile(origin_file):
+            install_path = _read_text_auto(origin_file).strip().splitlines()[0].strip()
+            found.append((entry, data_dir, install_path))
+    return found
+
+
+def parse_metaeditor_log(log_path):
+    if not os.path.isfile(log_path):
+        raise BridgeError("MetaEditor log not found: %s" % log_path)
+    text = _read_text_auto(log_path)
+    lines = text.splitlines()
+    m = re.search(r"result:\s*(\d+)\s+errors?,\s*(\d+)\s+warnings?", text, re.IGNORECASE)
+    if not m:
+        raise BridgeError("MetaEditor log missing result line (%s)" % log_path)
+    errors = int(m.group(1))
+    warnings = int(m.group(2))
+    err_lines = [ln.strip() for ln in lines if re.search(r"\berror\b", ln, re.IGNORECASE) and not re.search(r"\bresult:", ln, re.IGNORECASE)]
+    return errors, warnings, err_lines
+
+
+def install_ea(terminal_id=None, no_compile=False, appdata=None, platform_name=None):
+    plat = platform_name if platform_name is not None else os.name
+    if plat != "nt":
+        raise BridgeError("bridge.py install-ea is Windows-only (MetaEditor64 is a Windows binary)")
+
+    terminals = discover_mt5_terminals(appdata=appdata)
+    if not terminals:
+        raise BridgeError("no MT5 data folder found under %APPDATA%\\MetaQuotes\\Terminal (expected MQL5\\Experts and origin.txt)")
+
+    if terminal_id:
+        matches = [t for t in terminals if t[0].lower() == terminal_id.lower()]
+        if not matches:
+            avail = ", ".join(t[0] for t in terminals)
+            raise BridgeError("MT5 terminal %r not found; available: %s" % (terminal_id, avail))
+        tid, data_dir, install_dir = matches[0]
+    elif len(terminals) == 1:
+        tid, data_dir, install_dir = terminals[0]
+    else:
+        listing = "\n".join("  %s  (%s)" % (t[0], t[2]) for t in terminals)
+        raise BridgeError("multiple MT5 data folders found; pass --terminal ID:\n%s" % listing)
+
+    src_mq5 = os.path.join(_HERE, "mql5", "TraderSkillBridge.mq5")
+    if not os.path.isfile(src_mq5):
+        raise BridgeError("EA source not found: %s" % src_mq5)
+
+    experts_dir = os.path.join(data_dir, "MQL5", "Experts")
+    dst_mq5 = os.path.join(experts_dir, "TraderSkillBridge.mq5")
+    bak_mq5 = dst_mq5 + ".bak"
+    had_existing = os.path.isfile(dst_mq5)
+    if had_existing:
+        shutil.copy2(dst_mq5, bak_mq5)
+    shutil.copy2(src_mq5, dst_mq5)
+
+    if no_compile:
+        print("Copied TraderSkillBridge.mq5 to %s (--no-compile)." % dst_mq5)
+        return 0
+
+    metaeditor = shutil.which("metaeditor64", path=install_dir)
+    if not metaeditor:
+        cand = os.path.join(install_dir, "metaeditor64.exe")
+        if os.path.isfile(cand):
+            metaeditor = cand
+    if not metaeditor:
+        if had_existing and os.path.isfile(bak_mq5):
+            shutil.copy2(bak_mq5, dst_mq5)
+        raise BridgeError("metaeditor64.exe not found in %s" % install_dir)
+
+    log_path = os.path.join(experts_dir, "TraderSkillBridge.compile.log")
+    if os.path.isfile(log_path):
+        os.remove(log_path)
+    subprocess.run(
+        [metaeditor, "/compile:%s" % dst_mq5, "/log:%s" % log_path],
+        capture_output=True, text=True, check=False,
+    )
+    try:
+        errors, _warnings, err_lines = parse_metaeditor_log(log_path)
+    except BridgeError as e:
+        if had_existing and os.path.isfile(bak_mq5):
+            shutil.copy2(bak_mq5, dst_mq5)
+        raise BridgeError("%s (log: %s)" % (e, log_path))
+
+    if errors > 0:
+        if had_existing and os.path.isfile(bak_mq5):
+            shutil.copy2(bak_mq5, dst_mq5)
+        detail = "\n".join(err_lines[:10]) if err_lines else "see log"
+        raise BridgeError("MetaEditor compile failed (%d error(s), log: %s):\n%s" % (errors, log_path, detail))
+
+    print("Compiled. MT5 reloads an attached EA automatically after a recompile and keeps its inputs; check with bridge.py status.")
+    return 0
+
+
+def cmd_install_ea(a):
+    return install_ea(terminal_id=a.terminal, no_compile=a.no_compile)
+
+
 # ---------------------------------------------------------------- CLI
 
 def main(argv=None):
@@ -874,11 +1003,15 @@ def main(argv=None):
     pr.add_argument("--orders", default="trader/orders.json")
     pr.add_argument("--state", default="trader/state/broker.json")
 
+    pi = sub.add_parser("install-ea", help="Copy TraderSkillBridge.mq5 to MT5 MQL5\\Experts and compile (Windows)")
+    pi.add_argument("--terminal", default=None, help="MT5 Terminal ID when multiple data folders exist")
+    pi.add_argument("--no-compile", action="store_true", help="Copy .mq5 without running metaeditor64.exe")
+
     args = ap.parse_args(argv)
     handlers = {
         "status": cmd_status, "quote": cmd_quote, "positions": cmd_positions,
         "send": cmd_send, "close": cmd_close, "stop": cmd_stop, "resume": cmd_resume,
-        "sync": cmd_sync, "resolve": cmd_resolve,
+        "sync": cmd_sync, "resolve": cmd_resolve, "install-ea": cmd_install_ea,
     }
     try:
         return handlers[args.cmd](args)

@@ -4,8 +4,9 @@
 //|                        Follows skills/trader-autotrade/PROTOCOL.md|
 //+------------------------------------------------------------------+
 #property copyright "Trader Skill ID (MIT)"
-#property version   "1.00"
+#property version   "1.01"
 #property strict
+#define EA_VERSION  "1.01"
 
 #include <Trade\Trade.mqh>
 
@@ -390,6 +391,7 @@ void WriteStatus()
    FileWriteString(fh, "stopped=" + IntegerToString(stopped) + "\n");
    FileWriteString(fh, "flat_time_utc=" + FlatTimeUTC + "\n");
    FileWriteString(fh, "server_offset_sec=" + IntegerToString(ServerOffsetSec()) + "\n");
+   FileWriteString(fh, "ea_version=" + EA_VERSION + "\n");
 
    for(int i = PositionsTotal() - 1; i >= 0; i--)
      {
