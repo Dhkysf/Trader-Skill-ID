@@ -1170,20 +1170,76 @@ class _SimReplayEA:
         return closed_any
 
 
+def _make_replay_run_dir(day_str, now_utc=None):
+    ts = (now_utc or _utc_now()).strftime("%H%M%S")
+    base = os.path.join("trader", "replay", "%s-%s" % (day_str, ts))
+    cand = base
+    n = 2
+    while True:
+        try:
+            os.makedirs(cand, exist_ok=False)
+            return cand
+        except FileExistsError:
+            cand = "%s-%d" % (base, n)
+            n += 1
+
+
+def _norm_path(path):
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _refuse_live_replay_paths(state_path, portfolio_path, log_path, at_state_path, blackout_path, work_dir):
+    live_exact = (
+        DEFAULT_STATE_PATH,
+        DEFAULT_PORTFOLIO_PATH,
+        DEFAULT_LOG_PATH,
+        DEFAULT_AT_STATE_PATH,
+        DEFAULT_BLACKOUT_PATH,
+        DEFAULT_WORK_DIR,
+    )
+    live_norm = [_norm_path(p) for p in live_exact]
+    live_work = _norm_path(DEFAULT_WORK_DIR)
+    for p in (state_path, portfolio_path, log_path, at_state_path, blackout_path, work_dir):
+        if not p:
+            continue
+        np = _norm_path(p)
+        if np in live_norm or np.startswith(live_work + os.sep):
+            raise AutotradeError("replay refuses to write to live path: %s" % p)
+
+
 def replay_day(
-    offline_dir, day_str, bdir,
+    offline_dir, day_str, bdir=None,
     config_path=DEFAULT_CONFIG_PATH,
-    state_path=DEFAULT_STATE_PATH,
-    portfolio_path=DEFAULT_PORTFOLIO_PATH,
+    state_path=None,
+    portfolio_path=None,
     prices_path=DEFAULT_PRICES_PATH,
-    log_path=DEFAULT_LOG_PATH,
-    at_state_path=DEFAULT_AT_STATE_PATH,
-    blackout_path=DEFAULT_BLACKOUT_PATH,
-    work_dir=DEFAULT_WORK_DIR,
+    log_path=None,
+    at_state_path=None,
+    blackout_path=None,
+    work_dir=None,
     on_tick=None,
     simulate_fills=False,
 ):
+    if any(x is None for x in (bdir, state_path, portfolio_path, log_path, at_state_path, blackout_path, work_dir)):
+        run_dir = _make_replay_run_dir(day_str)
+        if bdir is None:
+            bdir = os.path.join(run_dir, "bridge")
+        if state_path is None:
+            state_path = os.path.join(run_dir, "broker.json")
+        if portfolio_path is None:
+            portfolio_path = os.path.join(run_dir, "portfolio.json")
+        if log_path is None:
+            log_path = os.path.join(run_dir, "autotrade.jsonl")
+        if at_state_path is None:
+            at_state_path = os.path.join(run_dir, "autotrade_state.json")
+        if blackout_path is None:
+            blackout_path = os.path.join(run_dir, "blackout.json")
+            with open(blackout_path, "w", encoding="utf-8") as fh:
+                fh.write("[]\n")
+        if work_dir is None:
+            work_dir = os.path.join(run_dir, "work")
     _refuse_real_mt5_dir(bdir)
+    _refuse_live_replay_paths(state_path, portfolio_path, log_path, at_state_path, blackout_path, work_dir)
     cfg, p, at = load_and_validate_config(config_path)
     day = datetime.date.fromisoformat(day_str)
     strategies = [s for s in (at.get("strategies") or []) if s.get("enabled", True)]
@@ -1264,13 +1320,27 @@ def replay_day(
 
 
 def cmd_replay(a):
-    cfg, _, _ = load_and_validate_config(a.config)
-    bdir = bridge._resolve_bridge_dir(a.bridge_dir, cfg)
+    load_and_validate_config(a.config)
+    run_dir = None
+    if any(x is None for x in (a.bridge_dir, a.state, a.portfolio, a.log, a.at_state, a.blackout, a.work_dir)):
+        run_dir = _make_replay_run_dir(a.date)
+    bdir = a.bridge_dir if a.bridge_dir is not None else os.path.join(run_dir, "bridge")
+    state_path = a.state if a.state is not None else os.path.join(run_dir, "broker.json")
+    portfolio_path = a.portfolio if a.portfolio is not None else os.path.join(run_dir, "portfolio.json")
+    log_path = a.log if a.log is not None else os.path.join(run_dir, "autotrade.jsonl")
+    at_state_path = a.at_state if a.at_state is not None else os.path.join(run_dir, "autotrade_state.json")
+    if a.blackout is not None:
+        blackout_path = a.blackout
+    else:
+        blackout_path = os.path.join(run_dir, "blackout.json")
+        with open(blackout_path, "w", encoding="utf-8") as fh:
+            fh.write("[]\n")
+    work_dir = a.work_dir if a.work_dir is not None else os.path.join(run_dir, "work")
     evs = replay_day(
         a.offline, a.date, bdir,
-        config_path=a.config, state_path=a.state, portfolio_path=a.portfolio,
-        prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
-        blackout_path=a.blackout, work_dir=a.work_dir,
+        config_path=a.config, state_path=state_path, portfolio_path=portfolio_path,
+        prices_path=a.prices, log_path=log_path, at_state_path=at_state_path,
+        blackout_path=blackout_path, work_dir=work_dir,
         simulate_fills=a.simulate_fills,
     )
     for e in evs:
@@ -1281,8 +1351,9 @@ def cmd_replay(a):
             ))
     counts = {k: sum(1 for e in evs if e.get("decision") == k) for k in ("dry_run", "refused", "sent", "filled")}
     print("Replay %s complete: dry_run=%d refused=%d sent=%d filled=%d (log: %s)" % (
-        a.date, counts["dry_run"], counts["refused"], counts["sent"], counts["filled"], a.log,
+        a.date, counts["dry_run"], counts["refused"], counts["sent"], counts["filled"], log_path,
     ))
+    print("report: autotrade.py report --log %s" % log_path)
     return 0
 
 
@@ -1311,18 +1382,18 @@ def main(argv=None):
     p_rep.add_argument("--config", default=DEFAULT_CONFIG_PATH)
     p_rep.set_defaults(func=cmd_report)
 
-    p_rpl = sub.add_parser("replay", help="Replay one past day offline against a bridge folder")
+    p_rpl = sub.add_parser("replay", help="Replay one past day offline in an isolated trader/replay/ run folder")
     p_rpl.add_argument("--offline", required=True, help="Folder with offline 5m fixtures")
     p_rpl.add_argument("--date", required=True, help="YYYY-MM-DD")
-    p_rpl.add_argument("--bridge-dir", required=True)
+    p_rpl.add_argument("--bridge-dir", default=None)
     p_rpl.add_argument("--config", default=DEFAULT_CONFIG_PATH)
-    p_rpl.add_argument("--state", default=DEFAULT_STATE_PATH)
-    p_rpl.add_argument("--portfolio", default=DEFAULT_PORTFOLIO_PATH)
+    p_rpl.add_argument("--state", default=None)
+    p_rpl.add_argument("--portfolio", default=None)
     p_rpl.add_argument("--prices", default=DEFAULT_PRICES_PATH)
-    p_rpl.add_argument("--log", default=DEFAULT_LOG_PATH)
-    p_rpl.add_argument("--at-state", default=DEFAULT_AT_STATE_PATH)
-    p_rpl.add_argument("--blackout", default=DEFAULT_BLACKOUT_PATH)
-    p_rpl.add_argument("--work-dir", default=DEFAULT_WORK_DIR)
+    p_rpl.add_argument("--log", default=None)
+    p_rpl.add_argument("--at-state", default=None)
+    p_rpl.add_argument("--blackout", default=None)
+    p_rpl.add_argument("--work-dir", default=None)
     p_rpl.add_argument("--simulate-fills", action="store_true", help="Simulate next-bar-open fills and SL/TP/flat exits")
     p_rpl.set_defaults(func=cmd_replay)
 

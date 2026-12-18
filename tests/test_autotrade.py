@@ -1202,6 +1202,78 @@ class AutotradeRunnerTests(unittest.TestCase):
             autotrade._refuse_real_mt5_dir("/tmp/x/MetaQuotes/Terminal/Common/Files/TraderSkillID")
         autotrade._refuse_real_mt5_dir("/tmp/x/sim")
 
+    def test_replay_without_paths_isolates_from_live_state_and_suffixes_same_second(self):
+        import subprocess
+        import sys
+        script = os.path.join(ROOT, "skills", "trader-autotrade", "autotrade.py")
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            self._seed_at_ws(ws, bdir, mode="demo")
+            live_broker = os.path.join(ws, "trader", "state", "broker.json")
+            live_pf = os.path.join(ws, "trader", "portfolio.json")
+            live_work = os.path.join(ws, "trader", "autotrade")
+            os.makedirs(live_work, exist_ok=True)
+            broker_bytes = b'{"orders": [{"id": "keep-live"}]}\n'
+            pf_bytes = b'{"cash": 1000.0, "positions": []}\n'
+            work_bytes = b'{"keep": true}\n'
+            with open(live_broker, "wb") as fh:
+                fh.write(broker_bytes)
+            with open(live_pf, "wb") as fh:
+                fh.write(pf_bytes)
+            with open(os.path.join(live_work, "plan.json"), "wb") as fh:
+                fh.write(work_bytes)
+
+            res = subprocess.run(
+                [sys.executable, script, "replay", "--offline", self._fx_dir, "--date", "2026-11-26", "--simulate-fills"],
+                cwd=ws, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("filled=1", res.stdout)
+            self.assertIn("report: autotrade.py report --log ", res.stdout)
+
+            with open(live_broker, "rb") as fh:
+                self.assertEqual(fh.read(), broker_bytes)
+            with open(live_pf, "rb") as fh:
+                self.assertEqual(fh.read(), pf_bytes)
+            with open(os.path.join(live_work, "plan.json"), "rb") as fh:
+                self.assertEqual(fh.read(), work_bytes)
+            self.assertFalse(os.path.exists(os.path.join(ws, "trader", "state", "autotrade.jsonl")))
+            self.assertFalse(os.path.exists(os.path.join(ws, "trader", "state", "autotrade_state.json")))
+
+            replay_root = os.path.join(ws, "trader", "replay")
+            runs = sorted(os.listdir(replay_root))
+            self.assertEqual(len(runs), 1)
+            run_dir = os.path.join(replay_root, runs[0])
+            self.assertTrue(os.path.isfile(os.path.join(run_dir, "autotrade.jsonl")))
+            self.assertTrue(os.path.isfile(os.path.join(run_dir, "broker.json")))
+            with open(os.path.join(run_dir, "blackout.json"), encoding="utf-8") as fh:
+                self.assertEqual(json.load(fh), [])
+
+            # Same-second replay gets a -2 suffix
+            old_cwd = os.getcwd()
+            os.chdir(ws)
+            try:
+                fixed = datetime.datetime(2026, 11, 26, 12, 0, 0)
+                d1 = autotrade._make_replay_run_dir("2026-11-26", now_utc=fixed)
+                d2 = autotrade._make_replay_run_dir("2026-11-26", now_utc=fixed)
+                self.assertNotEqual(d1, d2)
+                self.assertTrue(d2.endswith("-2"))
+            finally:
+                os.chdir(old_cwd)
+
+    def test_replay_refuses_explicit_live_state_path(self):
+        import subprocess
+        import sys
+        script = os.path.join(ROOT, "skills", "trader-autotrade", "autotrade.py")
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            self._seed_at_ws(ws, bdir, mode="dry_run")
+            res = subprocess.run(
+                [sys.executable, script, "replay", "--offline", self._fx_dir, "--date", "2026-11-26",
+                 "--state", os.path.join("trader", "state", "broker.json")],
+                cwd=ws, capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("refuses", res.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
