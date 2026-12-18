@@ -145,14 +145,9 @@ def main(argv=None):
         return 1
 
     for name in res["removed"]:
-        print("Removed old skill: %s" % name)
+        print("Removed old skill: %s" % name, flush=True)
     print("Installed %d skills (v%s, including trader-core) into %s"
-          % (len(res["skills"]), res["version"], res["target"]))
-    if args.agent == "agents":
-        print("Try first: /trader-news BBCA  (or $trader-news BBCA in Codex, /skill:trader-news BBCA in Pi)")
-    else:
-        print("Try first: /trader-news BBCA")
-    print("Next: copy skills\\trader-budget\\config.example.json to trader\\config.json in your trading folder.")
+          % (len(res["skills"]), res["version"], res["target"]), flush=True)
 
     if args.upgrade_config:
         ws = args.workspace
@@ -174,6 +169,15 @@ def main(argv=None):
         if r_mt5.returncode != 0:
             print("mt5 install-ea failed (exit %d)" % r_mt5.returncode, file=sys.stderr)
             return r_mt5.returncode
+
+    if args.agent == "agents":
+        print("Try first: /trader-news BBCA  (or $trader-news BBCA in Codex, /skill:trader-news BBCA in Pi)")
+    else:
+        print("Try first: /trader-news BBCA")
+    cfg_folder = os.path.abspath(args.workspace or args.dest or ".")
+    if not os.path.isfile(os.path.join(cfg_folder, "trader", "config.json")):
+        print("Next: copy skills\\trader-budget\\config.example.json (IDX) or "
+              "skills\\trader-budget\\config.fx.example.json (forex) to trader\\config.json in your trading folder.")
 
     return 0
 

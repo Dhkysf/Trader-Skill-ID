@@ -323,6 +323,30 @@ class Repo(unittest.TestCase):
             self.assertEqual(upgraded["autotrade"]["mode"], "dry_run")
             self.assertEqual(upgraded["autotrade"]["max_volume"], 0.01)
 
+    def test_install_py_end_hint_and_output_order(self):
+        installer = os.path.join(ROOT, "install.py")
+        with tempfile.TemporaryDirectory() as dest:
+            r1 = subprocess.run(
+                [sys.executable, installer, "--agent", "agents", "--dest", dest],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertIn("Next:", r1.stdout)
+            self.assertIn("config.example.json", r1.stdout)
+            self.assertIn("config.fx.example.json", r1.stdout)
+
+            os.makedirs(os.path.join(dest, "trader"), exist_ok=True)
+            with open(os.path.join(dest, "trader", "config.json"), "w", encoding="utf-8") as fh:
+                json.dump({"market": "fx", "autotrade": {"enabled": True}}, fh)
+
+            r2 = subprocess.run(
+                [sys.executable, installer, "--agent", "agents", "--dest", dest, "--force", "--upgrade-config"],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertNotIn("Next:", r2.stdout)
+            self.assertLess(r2.stdout.index("Installed "), r2.stdout.index("Try first:"))
+
 
 if __name__ == "__main__":
     unittest.main()
