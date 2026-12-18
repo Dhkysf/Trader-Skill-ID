@@ -542,6 +542,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         elif b["et"] <= local:
             res["forming"] = {"bar_start": hm(b["et"]), "closes": ampm(b["end"]), "price": r2(b["c"], pdec)}
     res["_bars"] = bars
+    res["_pending"] = pending
     res["bars_closed"] = len(bars)
 
     if local < open_dt:
@@ -560,14 +561,25 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     if or_bars:
         res["opening_range"] = {"high": r2(max(b["h"] for b in or_bars), pdec), "low": r2(min(b["l"] for b in or_bars), pdec),
                                 "minutes": or_minutes, "bars": len(or_bars), "of": n_or,
-                                "complete": local >= or_end, "avg_volume": int(round(avg_vol))}
+                                "complete": local >= or_end and len(or_bars) >= n_or, "avg_volume": int(round(avg_vol))}
     if setup == "orb":
         if local < or_end:
             res.update(phase="forming", reason="%d of %d range bars closed; the range is set at %s" % (
                 len(or_bars), n_or, short(or_end)))
             return res
-        if not or_bars:
+        if not or_bars and not (pending and pending["slot"] < n_or):
             res.update(status="no-data", phase="open", reason="Yahoo sent no bars for the opening range")
+            return res
+        if len(or_bars) < n_or:
+            closed_slots = {b["slot"] for b in or_bars}
+            if pending and pending["slot"] < n_or:
+                miss_dt = pending["et"]
+            else:
+                miss_slot = next(s for s in range(n_or) if s not in closed_slots)
+                miss_dt = open_dt + datetime.timedelta(seconds=miss_slot * step)
+            res.update(status="waiting", phase="forming",
+                       reason="range bar %s still pending at Yahoo (%d of %d closed)" % (
+                           hm(miss_dt), len(or_bars), n_or))
             return res
         lvl = min(b["l"] for b in or_bars) if is_short else max(b["h"] for b in or_bars)
     else:
@@ -668,9 +680,20 @@ def _eval_range(res, bars, pending, local, open_dt, close_dt, before, cutoff,
     base_end = open_dt + datetime.timedelta(minutes=base_bars * 5)
     res["base_bars"] = base_bars
     if len(bars) < base_bars:
-        res.update(status="waiting", phase="forming",
-                   reason="%d of %d base bars closed in this session; base is ready at %s"
-                   % (len(bars), base_bars, short(base_end)))
+        if local >= base_end:
+            closed_slots = {b["slot"] for b in bars}
+            if pending and pending["slot"] < base_bars:
+                miss_dt = pending["et"]
+            else:
+                miss_slot = next(s for s in range(base_bars) if s not in closed_slots)
+                miss_dt = open_dt + datetime.timedelta(minutes=miss_slot * 5)
+            res.update(status="waiting", phase="forming",
+                       reason="range bar %s still pending at Yahoo (%d of %d closed)" % (
+                           hm(miss_dt), len(bars), base_bars))
+        else:
+            res.update(status="waiting", phase="forming",
+                       reason="%d of %d base bars closed in this session; base is ready at %s"
+                       % (len(bars), base_bars, short(base_end)))
         return res
     trig, trig_bh, trig_bl, trig_avg_v = None, None, None, None
     for k in range(len(bars) - 1, base_bars - 1, -1):

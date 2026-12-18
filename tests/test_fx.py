@@ -908,6 +908,55 @@ class FxPipelineTest(unittest.TestCase):
         rep_small = "\n".join(tm_mod.report(small_doc))
         self.assertIn("Fewer than 20 full sessions means no verdict.", rep_small)
 
+    def test_orb_and_range_wait_for_pending_bar(self):
+        fx = market.load("fx")
+        cfg = {"market": "fx", "allow_short": True}
+        day = datetime.date(2026, 11, 26)
+        open_dt = market.orb_session_open(fx, "london", day)
+
+        def _utc_ts(local_dt):
+            return int(market.local_to_utc(fx, local_dt).replace(tzinfo=datetime.timezone.utc).timestamp())
+
+        # 3 ORB bars (03:00, 03:05, 03:10 ET); 3rd bar has highest high (1.07250)
+        bars = [
+            {"t": _utc_ts(open_dt), "o": 1.0715, "h": 1.0720, "l": 1.0710, "c": 1.0718, "v": 100},
+            {"t": _utc_ts(open_dt + datetime.timedelta(minutes=5)), "o": 1.0718, "h": 1.0721, "l": 1.0712, "c": 1.07193, "v": 100},
+            {"t": _utc_ts(open_dt + datetime.timedelta(minutes=10)), "o": 1.0719, "h": 1.0725, "l": 1.0714, "c": 1.0722, "v": 100},
+        ]
+        # Yahoo's last trade is 03:14:40 ET, before 03:15:00 bar close
+        dt_ts = _utc_ts(open_dt + datetime.timedelta(minutes=14, seconds=40))
+        ch = {"symbol": "EURUSD", "bars": bars, "data_time": dt_ts}
+
+        # At 03:15:10 ET (before SETTLE=60s): 3rd bar is pending -> waiting/forming, no level
+        now_10 = market.local_to_utc(fx, open_dt + datetime.timedelta(minutes=15, seconds=10))
+        r1 = entry.evaluate(ch, now_10, setup="orb", or_minutes=15, cfg=cfg, p=fx, side="buy", session_name="london")
+        self.assertEqual((r1["status"], r1["phase"]), ("waiting", "forming"))
+        self.assertIsNone(r1["level"])
+        self.assertFalse(r1["opening_range"]["complete"])
+        self.assertEqual(r1["opening_range"]["bars"], 2)
+        self.assertIn("range bar 03:10 still pending at Yahoo (2 of 3 closed)", r1["reason"])
+
+        # At 03:16:10 ET (after SETTLE=60s): all 3 bars closed, level uses 3-bar high 1.0725
+        now_70 = market.local_to_utc(fx, open_dt + datetime.timedelta(minutes=16, seconds=10))
+        r2 = entry.evaluate(ch, now_70, setup="orb", or_minutes=15, cfg=cfg, p=fx, side="buy", session_name="london")
+        self.assertEqual(r2["opening_range"]["bars"], 3)
+        self.assertTrue(r2["opening_range"]["complete"])
+        self.assertEqual(r2["level"], 1.0725)
+
+        # Range setup (base_bars=6): 6th bar pending at base_end + 10s -> waiting/forming, no level
+        sess_open = market.trading_day_window(fx, day)[0][0]
+        rbars = [
+            {"t": _utc_ts(sess_open + datetime.timedelta(minutes=5 * i)), "o": 1.071, "h": 1.072, "l": 1.070, "c": 1.0715, "v": 100}
+            for i in range(6)
+        ]
+        r_dt = _utc_ts(sess_open + datetime.timedelta(minutes=29, seconds=40))
+        rch = {"symbol": "EURUSD", "bars": rbars, "data_time": r_dt}
+        r_now = market.local_to_utc(fx, sess_open + datetime.timedelta(minutes=30, seconds=10))
+        rr = entry.evaluate(rch, r_now, setup="range", base_bars=6, cfg=cfg, p=fx, side="buy")
+        self.assertEqual((rr["status"], rr["phase"]), ("waiting", "forming"))
+        self.assertIsNone(rr["level"])
+        self.assertIn("still pending at Yahoo (5 of 6 closed)", rr["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()
