@@ -300,6 +300,29 @@ class Repo(unittest.TestCase):
         self.assertEqual(inst.resolve_target("antigravity", global_install=True, home=home),
                          os.path.join(home, ".gemini", "config", "skills"))
 
+    def test_install_py_upgrade_config_and_mt5_failure_preserves_earlier_steps(self):
+        installer = os.path.join(ROOT, "install.py")
+        with tempfile.TemporaryDirectory() as dest, tempfile.TemporaryDirectory() as empty_appdata:
+            os.makedirs(os.path.join(dest, "trader"), exist_ok=True)
+            cfg_path = os.path.join(dest, "trader", "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump({"market": "fx", "autotrade": {"enabled": True, "max_volume": 0.01}}, fh)
+
+            env = dict(os.environ, APPDATA=empty_appdata)
+            r = subprocess.run(
+                [sys.executable, installer, "--agent", "antigravity", "--dest", dest,
+                 "--force", "--upgrade-config", "--mt5"],
+                cwd=ROOT, env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("mt5 install-ea failed", r.stderr)
+            # Earlier steps (skills + config upgrade) remain intact
+            self.assertTrue(os.path.isfile(os.path.join(dest, ".agents", "skills", "trader-autotrade", "SKILL.md")))
+            with open(cfg_path, encoding="utf-8") as fh:
+                upgraded = json.load(fh)
+            self.assertEqual(upgraded["autotrade"]["mode"], "dry_run")
+            self.assertEqual(upgraded["autotrade"]["max_volume"], 0.01)
+
 
 if __name__ == "__main__":
     unittest.main()

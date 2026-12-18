@@ -61,6 +61,13 @@ git pull
 python install.py --agent agents --dest E:\Projects\Trading-Lab --force
 ```
 
+For a forex workspace (`autotrade` + MT5 EA), this one command also upgrades `trader\config.json` and copies/recompiles the EA:
+
+```powershell
+git pull
+python install.py --agent antigravity --dest "<Trading-FX>" --force --upgrade-config --mt5
+```
+
 Your `trader\` and `data\` folders are not touched.
 
 Open that folder in your agent, start a new chat, and run `/trader-news BBCA` (see the table below for how each agent invokes skills).

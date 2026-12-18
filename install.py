@@ -5,6 +5,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 
 AGENTS = ("agents", "claude", "hermes", "antigravity")
@@ -129,12 +130,18 @@ def main(argv=None):
                      help="Install into the user's global skills folder for --agent.")
     parser.add_argument("--force", action="store_true",
                         help="Replace existing trader-* folders and remove obsolete trader-* folders.")
+    parser.add_argument("--workspace", default=None,
+                        help="Trading folder holding trader/config.json (default: --dest when it contains trader/).")
+    parser.add_argument("--upgrade-config", action="store_true",
+                        help="Run autotrade.py config --upgrade on <workspace>/trader/config.json.")
+    parser.add_argument("--mt5", action="store_true",
+                        help="Run bridge.py install-ea to copy and compile TraderSkillBridge.mq5.")
     args = parser.parse_args(argv)
 
     try:
         res = install_skills(args.agent, dest=args.dest, global_install=args.global_install, force=args.force)
     except (RuntimeError, ValueError, OSError) as e:
-        print(str(e), file=sys.stderr)
+        print("install-skills failed: %s" % e, file=sys.stderr)
         return 1
 
     for name in res["removed"]:
@@ -146,6 +153,28 @@ def main(argv=None):
     else:
         print("Try first: /trader-news BBCA")
     print("Next: copy skills\\trader-budget\\config.example.json to trader\\config.json in your trading folder.")
+
+    if args.upgrade_config:
+        ws = args.workspace
+        if ws is None and args.dest and os.path.isdir(os.path.join(os.path.abspath(args.dest), "trader")):
+            ws = args.dest
+        if not ws:
+            print("upgrade-config failed: pass --workspace FOLDER (or --dest containing trader/)", file=sys.stderr)
+            return 1
+        cfg_path = os.path.join(os.path.abspath(ws), "trader", "config.json")
+        at_script = os.path.join(res["target"], "trader-autotrade", "autotrade.py")
+        r_cfg = subprocess.run([sys.executable, at_script, "config", "--upgrade", "--config", cfg_path])
+        if r_cfg.returncode != 0:
+            print("upgrade-config failed (exit %d)" % r_cfg.returncode, file=sys.stderr)
+            return r_cfg.returncode
+
+    if args.mt5:
+        br_script = os.path.join(res["target"], "trader-autotrade", "bridge.py")
+        r_mt5 = subprocess.run([sys.executable, br_script, "install-ea"])
+        if r_mt5.returncode != 0:
+            print("mt5 install-ea failed (exit %d)" % r_mt5.returncode, file=sys.stderr)
+            return r_mt5.returncode
+
     return 0
 
 

@@ -35,6 +35,7 @@ python "<skill-dir>/bridge.py" stop
 python "<skill-dir>/bridge.py" resume
 python "<skill-dir>/bridge.py" sync
 python "<skill-dir>/bridge.py" resolve --index 1 --not-sent
+python "<skill-dir>/bridge.py" install-ea
 ```
 
 ## Autotrade Runner (`autotrade.py`, Demo Only)
@@ -44,8 +45,10 @@ Runs the existing pipeline (`entry -> exit -> timemachine -> budget -> risk -> b
 ```powershell
 python .agents\skills\trader-autotrade\autotrade.py run
 python .agents\skills\trader-autotrade\autotrade.py report
-python .agents\skills\trader-autotrade\autotrade.py replay --offline tests\fixtures\fx --date 2026-11-26 --bridge-dir C:\temp\bridge
-python .agents\skills\trader-autotrade\autotrade.py replay --offline tests\fixtures\fx --date 2026-11-26 --bridge-dir C:\temp\bridge --simulate-fills
+python .agents\skills\trader-autotrade\autotrade.py config --check
+python .agents\skills\trader-autotrade\autotrade.py config --upgrade
+python .agents\skills\trader-autotrade\autotrade.py replay --offline tests\fixtures\fx --date 2026-11-26
+python .agents\skills\trader-autotrade\autotrade.py replay --offline tests\fixtures\fx --date 2026-11-26 --simulate-fills
 ```
 
 - **Start**: run `python .agents\skills\trader-autotrade\autotrade.py run` in PowerShell and keep the window open (optional Windows Task Scheduler: start at `14:50` WIB on weekdays).
@@ -71,12 +74,17 @@ python .agents\skills\trader-autotrade\autotrade.py replay --offline tests\fixtu
    `FlatTimeUTC` is later than today's FX profile flat time; `send` refuses if
    more than 5 min later.
 
-## MT5 Demo Setup (Windows)
+## MT5 Demo Setup & Update (Windows)
 
-1. In MT5: **File > Open Data Folder**, copy `mql5\TraderSkillBridge.mq5` into
-   `MQL5\Experts\`.
-2. Open MetaEditor (`F4`), open `TraderSkillBridge.mq5`, press `F7` to compile
-   (0 errors).
+1. Install/compile the EA automatically in PowerShell:
+   `python .agents\skills\trader-autotrade\bridge.py install-ea`
+   (Or copy `mql5\TraderSkillBridge.mq5` to `MQL5\Experts\` and compile in MetaEditor with `F7`, 0 errors.)
+2. After updating Trader-Skill-ID, run:
+   ```powershell
+   git pull
+   python install.py --agent antigravity --dest "<Trading-FX>" --force --upgrade-config --mt5
+   ```
+   A recompile reloads the attached EA automatically (`REASON_RECOMPILE`) and keeps its inputs, so no remove/re-attach is needed. Check with `bridge.py status`.
 3. In MT5: **Tools > Options > Expert Advisors**, enable **Allow algorithmic
    trading**.
 4. Attach `TraderSkillBridge` to one chart (e.g. `EURUSD` M5) with inputs
