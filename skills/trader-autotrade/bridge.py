@@ -17,6 +17,8 @@ import sys
 import time
 
 EA_VERSION = "1.01"
+IO_RETRIES = 10
+IO_RETRY_DELAY = 0.1
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _CORE = os.path.normpath(os.path.join(_HERE, "..", "trader-core"))
@@ -118,42 +120,64 @@ def _require_fx_symbol(p, symbol):
 
 # ---------------------------------------------------------------- status & flat time
 
-def _read_kv_file(path):
+def _retry_io(path, fn, sleep_fn=None, retries=IO_RETRIES, delay=IO_RETRY_DELAY, missing_msg=None):
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
+    name = os.path.basename(path) or path
+    for attempt in range(retries + 1):
+        try:
+            return fn()
+        except (PermissionError, FileNotFoundError) as e:
+            if attempt < retries:
+                sleeper(delay)
+                continue
+            if isinstance(e, FileNotFoundError) and missing_msg:
+                raise BridgeError(missing_msg)
+            raise BridgeError("%s is busy (MT5 is rewriting it); try again" % name)
+        except OSError as e:
+            raise BridgeError("%s: %s" % (name, e))
+
+
+def _read_bridge_text(path, sleep_fn=None, missing_msg=None):
+    def _do():
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    return _retry_io(path, _do, sleep_fn=sleep_fn, missing_msg=missing_msg)
+
+
+def _read_kv_file(path, sleep_fn=None, missing_msg=None):
     scalars = {}
     positions = []
     quotes = {}
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if not line or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k, v = k.strip(), v.strip()
-            if k == "position":
-                cols = [c.strip() for c in v.split(",")]
-                if len(cols) >= 8:
-                    positions.append({
-                        "ticket": cols[0], "symbol": cols[1], "side": cols[2],
-                        "volume": float(cols[3]), "open_price": float(cols[4]),
-                        "sl": float(cols[5]), "tp": float(cols[6]), "profit": float(cols[7]),
-                    })
-            elif k == "quote":
-                cols = [c.strip() for c in v.split(",")]
-                if len(cols) >= 4:
-                    quotes[cols[0]] = {
-                        "symbol": cols[0], "bid": float(cols[1]),
-                        "ask": float(cols[2]), "spread_points": int(float(cols[3])),
-                    }
-            else:
-                scalars[k] = v
+    for raw in _read_bridge_text(path, sleep_fn=sleep_fn, missing_msg=missing_msg).splitlines():
+        line = raw.strip()
+        if not line or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k == "position":
+            cols = [c.strip() for c in v.split(",")]
+            if len(cols) >= 8:
+                positions.append({
+                    "ticket": cols[0], "symbol": cols[1], "side": cols[2],
+                    "volume": float(cols[3]), "open_price": float(cols[4]),
+                    "sl": float(cols[5]), "tp": float(cols[6]), "profit": float(cols[7]),
+                })
+        elif k == "quote":
+            cols = [c.strip() for c in v.split(",")]
+            if len(cols) >= 4:
+                quotes[cols[0]] = {
+                    "symbol": cols[0], "bid": float(cols[1]),
+                    "ask": float(cols[2]), "spread_points": int(float(cols[3])),
+                }
+        else:
+            scalars[k] = v
     return scalars, positions, quotes
 
 
-def read_status(bridge_dir, now_utc, max_age=10):
+def read_status(bridge_dir, now_utc, max_age=10, sleep_fn=None):
     path = os.path.join(bridge_dir, "status.txt")
-    if not os.path.isfile(path):
-        raise BridgeError("status.txt not found in %s (is TraderSkillBridge.mq5 running in MT5?)" % bridge_dir)
-    scalars, positions, quotes = _read_kv_file(path)
+    missing_msg = "status.txt not found in %s (is TraderSkillBridge.mq5 running in MT5?)" % bridge_dir
+    scalars, positions, quotes = _read_kv_file(path, sleep_fn=sleep_fn, missing_msg=missing_msg)
     ts = _parse_utc(scalars.get("time_utc"))
     if ts is None:
         raise BridgeError("status.txt has invalid time_utc: %r" % scalars.get("time_utc"))
@@ -195,7 +219,7 @@ def flat_time_diff_minutes(ea_flat_str, prof_utc_dt):
 
 # ---------------------------------------------------------------- atomic I/O
 
-def _atomic_write_text(path, text):
+def _atomic_write_text(path, text, sleep_fn=None):
     d = os.path.dirname(path)
     if d:
         os.makedirs(d, exist_ok=True)
@@ -204,7 +228,7 @@ def _atomic_write_text(path, text):
     with open(tmp, "w", encoding="ascii", newline="\r\n") as fh:
         fh.write(text)
         fh.flush()
-    os.replace(tmp, path)
+    _retry_io(path, lambda: os.replace(tmp, path), sleep_fn=sleep_fn)
 
 
 def _wait_for_result(bridge_dir, cmd_id, timeout=15.0, poll=0.2):
@@ -234,19 +258,18 @@ def _lookup_deal_in_file(bridge_dir, deal_ticket, timeout=3.0, poll=0.2):
     deadline = time.monotonic() + max(0.0, timeout)
     while True:
         if os.path.isfile(deals_path):
-            with open(deals_path, encoding="utf-8", errors="replace") as fh:
-                for raw in fh:
-                    line = raw.strip()
-                    if not line:
-                        continue
-                    cols = [c.strip() for c in line.split(",")]
-                    if len(cols) >= 10 and cols[0] == target:
-                        vol = ticket._f(cols[5])
-                        px = ticket._f(cols[6])
-                        comm = ticket._f(cols[8]) or 0.0
-                        swap = ticket._f(cols[9]) or 0.0
-                        if px is not None and px > 0 and vol is not None and vol > 0:
-                            return {"price": px, "volume": vol, "cost": max(0.0, -(comm + swap))}
+            for raw in _read_bridge_text(deals_path).splitlines():
+                line = raw.strip()
+                if not line:
+                    continue
+                cols = [c.strip() for c in line.split(",")]
+                if len(cols) >= 10 and cols[0] == target:
+                    vol = ticket._f(cols[5])
+                    px = ticket._f(cols[6])
+                    comm = ticket._f(cols[8]) or 0.0
+                    swap = ticket._f(cols[9]) or 0.0
+                    if px is not None and px > 0 and vol is not None and vol > 0:
+                        return {"price": px, "volume": vol, "cost": max(0.0, -(comm + swap))}
         rem = deadline - time.monotonic()
         if rem <= 0:
             return None
@@ -665,7 +688,7 @@ def cmd_resume(a):
     bdir = _resolve_bridge_dir(a.bridge_dir, cfg)
     stop_path = os.path.join(bdir, "STOP")
     if os.path.isfile(stop_path):
-        os.remove(stop_path)
+        _retry_io(stop_path, lambda: os.remove(stop_path))
         print("Deleted STOP file in %s." % bdir)
     else:
         print("No STOP file present in %s." % bdir)
@@ -727,45 +750,44 @@ def cmd_sync(a):
 
     deals_path = os.path.join(bdir, "deals.txt")
     if os.path.isfile(deals_path):
-        with open(deals_path, encoding="utf-8", errors="replace") as fh:
-            for raw in fh:
-                line = raw.strip()
-                if not line:
-                    continue
-                cols = [c.strip() for c in line.split(",")]
-                if len(cols) < 10:
-                    continue
-                dt_id, pos_id, t_str, bsym, side, vol_s, px_s, _prof, comm_s, swap_s = cols[:10]
-                if not dt_id or dt_id in seen_deals:
-                    continue
-                vol_f = ticket._f(vol_s)
-                px_f = ticket._f(px_s)
-                if vol_f is None or vol_f <= 0 or px_f is None or px_f <= 0:
-                    continue
-                sym = to_pack_symbol(cfg, p, bsym)
-                if sym not in market.pair_symbols(p):
-                    continue
-                t_utc = _parse_utc(t_str) or now_utc
-                day = market.to_local(p, t_utc).date().isoformat()
-                cost = max(0.0, -(float(comm_s) + float(swap_s)))
-                matched = pending_by_deal.get(dt_id)
-                if matched is None and pos_id not in ("", "0"):
-                    matched = placed_by_ticket.get(pos_id)
-                if matched and (matched.get("symbol") != sym or matched.get("side") != side.lower()):
-                    matched = None
-                if matched:
-                    pending_by_deal.pop(str(matched.get("mt5_deal_ticket") or ""), None)
-                    placed_by_ticket.pop(str(matched.get("mt5_ticket") or ""), None)
-                _record_fill_both(
-                    a.state, a.portfolio, cfg, p, t_utc, day, sym, side.lower(),
-                    vol_f, px_f, fee=cost if cost > 0 else None,
-                    fp=matched.get("fingerprint") if matched else None,
-                    cmd_id=matched.get("command_id") if matched else None,
-                    mt5_ticket=pos_id if pos_id not in ("", "0") else None,
-                    deal_ticket=dt_id,
-                )
-                seen_deals.add(dt_id)
-                added += 1
+        for raw in _read_bridge_text(deals_path).splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            cols = [c.strip() for c in line.split(",")]
+            if len(cols) < 10:
+                continue
+            dt_id, pos_id, t_str, bsym, side, vol_s, px_s, _prof, comm_s, swap_s = cols[:10]
+            if not dt_id or dt_id in seen_deals:
+                continue
+            vol_f = ticket._f(vol_s)
+            px_f = ticket._f(px_s)
+            if vol_f is None or vol_f <= 0 or px_f is None or px_f <= 0:
+                continue
+            sym = to_pack_symbol(cfg, p, bsym)
+            if sym not in market.pair_symbols(p):
+                continue
+            t_utc = _parse_utc(t_str) or now_utc
+            day = market.to_local(p, t_utc).date().isoformat()
+            cost = max(0.0, -(float(comm_s) + float(swap_s)))
+            matched = pending_by_deal.get(dt_id)
+            if matched is None and pos_id not in ("", "0"):
+                matched = placed_by_ticket.get(pos_id)
+            if matched and (matched.get("symbol") != sym or matched.get("side") != side.lower()):
+                matched = None
+            if matched:
+                pending_by_deal.pop(str(matched.get("mt5_deal_ticket") or ""), None)
+                placed_by_ticket.pop(str(matched.get("mt5_ticket") or ""), None)
+            _record_fill_both(
+                a.state, a.portfolio, cfg, p, t_utc, day, sym, side.lower(),
+                vol_f, px_f, fee=cost if cost > 0 else None,
+                fp=matched.get("fingerprint") if matched else None,
+                cmd_id=matched.get("command_id") if matched else None,
+                mt5_ticket=pos_id if pos_id not in ("", "0") else None,
+                deal_ticket=dt_id,
+            )
+            seen_deals.add(dt_id)
+            added += 1
 
     print("Sync complete: %d new fill(s) recorded." % added)
     return 0
@@ -804,21 +826,20 @@ def cmd_resolve(a):
 
     deals_path = os.path.join(bdir, "deals.txt")
     if os.path.isfile(deals_path):
-        with open(deals_path, encoding="utf-8", errors="replace") as fh:
-            for raw in fh:
-                line = raw.strip()
-                if not line:
-                    continue
-                cols = [c.strip() for c in line.split(",")]
-                if len(cols) < 10:
-                    continue
-                dt_id, _pos_id, t_str, bsym = cols[:4]
-                if to_pack_symbol(cfg, p, bsym) != sym:
-                    continue
-                t_utc = _parse_utc(t_str)
-                if t_utc is None or t_utc >= created_utc:
-                    raise BridgeError("refused: deals.txt has %s deal #%s at %s (>= created_utc %s); run `bridge.py sync`"
-                                      % (sym, dt_id, t_str, _fmt_utc(created_utc)))
+        for raw in _read_bridge_text(deals_path).splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            cols = [c.strip() for c in line.split(",")]
+            if len(cols) < 10:
+                continue
+            dt_id, _pos_id, t_str, bsym = cols[:4]
+            if to_pack_symbol(cfg, p, bsym) != sym:
+                continue
+            t_utc = _parse_utc(t_str)
+            if t_utc is None or t_utc >= created_utc:
+                raise BridgeError("refused: deals.txt has %s deal #%s at %s (>= created_utc %s); run `bridge.py sync`"
+                                  % (sym, dt_id, t_str, _fmt_utc(created_utc)))
 
     state.setdefault("orders", []).append({
         "at": ticket.local_iso(now_utc, p=p), "date": today, "index": a.index,

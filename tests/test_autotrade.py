@@ -678,6 +678,54 @@ class AutotradeTests(unittest.TestCase):
             self.assertEqual(os.listdir(os.path.join(bdir, "inbox")), [])
 
 
+    def test_read_status_retries_permission_error_and_raises_busy(self):
+        import builtins
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as bdir:
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:20:00Z")
+            now_utc = datetime.datetime(2026, 11, 26, 8, 20, 2)
+            status_path = os.path.join(bdir, "status.txt")
+            real_open = builtins.open
+
+            # 1. Fails twice with PermissionError, then succeeds
+            calls = [0]
+            sleeps = []
+
+            def flaky_open(file, *args, **kwargs):
+                if os.path.abspath(str(file)) == os.path.abspath(status_path) and calls[0] < 2:
+                    calls[0] += 1
+                    raise PermissionError(13, "Permission denied", status_path)
+                return real_open(file, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=flaky_open):
+                scalars, _, quotes, _ = bridge.read_status(bdir, now_utc, sleep_fn=sleeps.append)
+            self.assertEqual(scalars["trade_mode"], "demo")
+            self.assertIn("EURUSD", quotes)
+            self.assertEqual(len(sleeps), 2)
+
+            # 2. Always PermissionError -> BridgeError with "busy" (no raw OSError)
+            sleeps_busy = []
+
+            def always_locked(file, *args, **kwargs):
+                if os.path.abspath(str(file)) == os.path.abspath(status_path):
+                    raise PermissionError(13, "Permission denied", status_path)
+                return real_open(file, *args, **kwargs)
+
+            with mock.patch("builtins.open", side_effect=always_locked):
+                with self.assertRaises(bridge.BridgeError) as ctx:
+                    bridge.read_status(bdir, now_utc, sleep_fn=sleeps_busy.append)
+            self.assertIn("busy", str(ctx.exception))
+            self.assertEqual(len(sleeps_busy), bridge.IO_RETRIES)
+
+        # 3. Missing status.txt after retries keeps the "is TraderSkillBridge.mq5 running?" message
+        with tempfile.TemporaryDirectory() as empty_bdir:
+            with self.assertRaises(bridge.BridgeError) as ctx_miss:
+                bridge.read_status(empty_bdir, now_utc, sleep_fn=lambda _: None)
+            self.assertIn("is TraderSkillBridge.mq5 running in MT5?", str(ctx_miss.exception))
+
+
 import argparse
 import datetime
 from _load import ROOT

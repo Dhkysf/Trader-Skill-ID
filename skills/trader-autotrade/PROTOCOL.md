@@ -54,7 +54,7 @@ Fields:
 - **Resolving `unknown` / `placed` as `not_sent`**: `bridge.py resolve --index N --not-sent` marks an `unknown` or `placed` order as `not_sent` (with `--reason`), only if `status.txt` shows no open position for that symbol and `deals.txt` has no deal for that symbol at or after the command's `created_utc`. Once resolved, the user can approve and send a fresh ticket.
 
 ### `status.txt` (EA -> Python, rewritten every 2 s)
-Rewritten atomically via `status.tmp` -> `status.txt`.
+Rewritten atomically via `status.tmp` -> `status.txt`. On Windows, reading or replacing bridge files while the EA rewrites them can transiently hit `PermissionError` or `FileNotFoundError`, so `bridge.py` retries up to 10 times (0.1 s apart) before raising `BridgeError`.
 
 Scalar fields:
 - `time_utc`: current UTC ISO timestamp
