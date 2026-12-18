@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -1405,18 +1406,33 @@ class AutotradeRunnerTests(unittest.TestCase):
             with open(dst_mq5, "w", encoding="utf-8") as fh:
                 fh.write("// old-good-ea\n")
 
-            # Fake metaeditor64.cmd writing UTF-16 log with 0 errors
-            me_cmd = os.path.join(mt5_bin, "metaeditor64.cmd")
-            with open(me_cmd, "w", encoding="ascii") as fh:
-                fh.write(
-                    "@echo off\n"
-                    "setlocal enabledelayedexpansion\n"
-                    "for %%a in (%*) do (\n"
-                    "  set arg=%%~a\n"
-                    "  if \"!arg:~0,5!\"==\"/log:\" set LOGF=!arg:~5!\n"
-                    ")\n"
-                    "python -c \"import sys; open(sys.argv[1],'wb').write('result: 0 errors, 0 warnings\\r\\n'.encode('utf-16'))\" \"!LOGF!\"\n"
-                )
+            def _write_fake_metaeditor(log_text):
+                if os.name == "nt":
+                    me_cmd = os.path.join(mt5_bin, "metaeditor64.cmd")
+                    with open(me_cmd, "w", encoding="ascii") as fh:
+                        fh.write(
+                            "@echo off\n"
+                            "setlocal enabledelayedexpansion\n"
+                            "for %%a in (%*) do (\n"
+                            "  set arg=%%~a\n"
+                            "  if \"!arg:~0,5!\"==\"/log:\" set LOGF=!arg:~5!\n"
+                            ")\n"
+                            + '"%s" -c "import sys; open(sys.argv[1],\'wb\').write(%r.encode(\'utf-16\'))" "!LOGF!"\n'
+                            % (sys.executable, log_text)
+                        )
+                else:
+                    me_bin = os.path.join(mt5_bin, "metaeditor64")
+                    with open(me_bin, "w", encoding="utf-8") as fh:
+                        fh.write(
+                            "#!/usr/bin/env python3\n"
+                            "import sys\n"
+                            "logf = next(a[5:] for a in sys.argv[1:] if a.startswith('/log:'))\n"
+                            "open(logf, 'wb').write(%r.encode('utf-16'))\n" % log_text
+                        )
+                    os.chmod(me_bin, 0o755)
+
+            # Fake metaeditor64 writing UTF-16 log with 0 errors
+            _write_fake_metaeditor("result: 0 errors, 0 warnings\r\n")
 
             out = io.StringIO()
             with redirect_stdout(out):
@@ -1427,19 +1443,10 @@ class AutotradeRunnerTests(unittest.TestCase):
             with open(dst_mq5 + ".bak", encoding="utf-8") as fh:
                 self.assertEqual(fh.read(), "// old-good-ea\n")
 
-            # Fake metaeditor64.cmd writing UTF-16 log with 2 errors -> restores .bak and prints log path
+            # Fake metaeditor64 writing UTF-16 log with 2 errors -> restores .bak and prints log path
             with open(dst_mq5, "w", encoding="utf-8") as fh:
                 fh.write("// last-good-ea\n")
-            with open(me_cmd, "w", encoding="ascii") as fh:
-                fh.write(
-                    "@echo off\n"
-                    "setlocal enabledelayedexpansion\n"
-                    "for %%a in (%*) do (\n"
-                    "  set arg=%%~a\n"
-                    "  if \"!arg:~0,5!\"==\"/log:\" set LOGF=!arg:~5!\n"
-                    ")\n"
-                    "python -c \"import sys; open(sys.argv[1],'wb').write('TraderSkillBridge.mq5(10,1) : error 1: bad\\r\\nresult: 2 errors, 0 warnings\\r\\n'.encode('utf-16'))\" \"!LOGF!\"\n"
-                )
+            _write_fake_metaeditor("TraderSkillBridge.mq5(10,1) : error 1: bad\r\nresult: 2 errors, 0 warnings\r\n")
             with self.assertRaises(bridge.BridgeError) as ctx:
                 bridge.install_ea(appdata=appdata, platform_name="nt")
             self.assertIn("2 error(s)", str(ctx.exception))
