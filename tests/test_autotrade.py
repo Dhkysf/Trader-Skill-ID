@@ -1628,6 +1628,121 @@ class AutotradeRunnerTests(unittest.TestCase):
             self.assertFalse(os.path.exists(a.lock))
             self.assertIn("stopped by KeyboardInterrupt", out.getvalue())
 
+    def _live_eurusd_json(self, up_to_utc, reg_market_utc):
+        doc = json.loads(autotrade._fetch_chart_raw("EURUSD", self._fx_profile, offline_dir=self._fx_dir))
+        res = doc["chart"]["result"][0]
+        up_ts = int(up_to_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+        reg_ts = int(reg_market_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+        ts_list = res["timestamp"]
+        keep = [i for i, t in enumerate(ts_list) if int(t) <= up_ts]
+        res["timestamp"] = [ts_list[i] for i in keep]
+        q = res["indicators"]["quote"][0]
+        for k in ("open", "high", "low", "close", "volume"):
+            if k in q and isinstance(q[k], list):
+                q[k] = [q[k][i] for i in keep]
+        res["meta"]["regularMarketTime"] = reg_ts
+        return json.dumps(doc)
+
+    def test_runner_retries_pending_range_bar_past_settle(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, _ = self._seed_at_ws(ws, bdir, mode="dry_run")
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:16:10Z")
+            a = self._run_args(ws, bdir, cpath)
+
+            # 08:10 UTC (03:10 ET) is the 3rd ORB bar; regularMarketTime 08:14:40 < 08:15:00 close
+            raw_json = self._live_eurusd_json(
+                datetime.datetime(2026, 11, 26, 8, 10, 0),
+                datetime.datetime(2026, 11, 26, 8, 14, 40),
+            )
+            times = iter([
+                datetime.datetime(2026, 11, 26, 8, 15, 0),   # startup
+                datetime.datetime(2026, 11, 26, 8, 15, 10),  # +10s: 03:10 pending
+                datetime.datetime(2026, 11, 26, 8, 15, 30),  # +30s: 03:10 still pending (deduped)
+                datetime.datetime(2026, 11, 26, 8, 15, 50),  # +50s: 03:10 still pending (deduped)
+                datetime.datetime(2026, 11, 26, 8, 16, 10),  # +70s: after SETTLE=60s -> evaluated as closed
+                datetime.datetime(2026, 11, 26, 8, 16, 30),  # +90s: already acted, no re-eval
+            ])
+            cycle_calls = [0]
+            real_run_cycle = autotrade.run_cycle
+
+            def counting_cycle(*args, **kwargs):
+                cycle_calls[0] += 1
+                return real_run_cycle(*args, **kwargs)
+
+            with mock.patch.object(autotrade, "_fetch_chart_raw", return_value=raw_json):
+                with mock.patch.object(autotrade, "run_cycle", side_effect=counting_cycle):
+                    with redirect_stdout(io.StringIO()):
+                        rc = autotrade.cmd_run(
+                            a, now_fn=lambda: next(times), sleep_fn=lambda _: None, max_iterations=5,
+                        )
+            self.assertEqual(rc, 0)
+            self.assertEqual(cycle_calls[0], 4)  # +10, +30, +50, +70; not +90
+            with open(a.log, encoding="utf-8") as fh:
+                rows = [json.loads(ln) for ln in fh if ln.strip()]
+            late_rows = [r for r in rows if r.get("decision") == "skip" and str(r.get("reason", "")).startswith("data late:")]
+            self.assertEqual(len(late_rows), 1)
+            self.assertEqual(late_rows[0]["reason"], "data late: 03:10 pending")
+            post_rows = [r for r in rows if r.get("decision") == "skip" and "last close" in r.get("reason", "")]
+            self.assertEqual(len(post_rows), 1)
+
+    def test_runner_triggers_fresh_after_pending_breakout_bar_settles(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, _ = self._seed_at_ws(ws, bdir, mode="dry_run")
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:21:10Z")
+            a = self._run_args(ws, bdir, cpath)
+
+            # 08:15 UTC (03:15 ET) is the breakout bar; regularMarketTime 08:19:40 < 08:20:00 close
+            raw_json = self._live_eurusd_json(
+                datetime.datetime(2026, 11, 26, 8, 15, 0),
+                datetime.datetime(2026, 11, 26, 8, 19, 40),
+            )
+            times = iter([
+                datetime.datetime(2026, 11, 26, 8, 20, 0),   # startup
+                datetime.datetime(2026, 11, 26, 8, 20, 10),  # +10s: 03:15 pending
+                datetime.datetime(2026, 11, 26, 8, 20, 30),  # +30s: 03:15 pending
+                datetime.datetime(2026, 11, 26, 8, 20, 50),  # +50s: 03:15 pending
+                datetime.datetime(2026, 11, 26, 8, 21, 10),  # +70s: settled, triggers fresh
+            ])
+            with mock.patch.object(autotrade, "_fetch_chart_raw", return_value=raw_json):
+                with redirect_stdout(io.StringIO()):
+                    rc = autotrade.cmd_run(
+                        a, now_fn=lambda: next(times), sleep_fn=lambda _: None, max_iterations=4,
+                    )
+            self.assertEqual(rc, 0)
+            with open(a.log, encoding="utf-8") as fh:
+                rows = [json.loads(ln) for ln in fh if ln.strip()]
+            late_rows = [r for r in rows if r.get("decision") == "skip" and str(r.get("reason", "")).startswith("data late:")]
+            self.assertEqual(len(late_rows), 1)
+            self.assertEqual(late_rows[0]["reason"], "data late: 03:15 pending")
+            self.assertTrue(any(r.get("decision") == "dry_run" for r in rows))
+
+    def test_config_upgrade_adds_bar_window_seconds(self):
+        with tempfile.TemporaryDirectory() as ws:
+            os.makedirs(os.path.join(ws, "trader"), exist_ok=True)
+            cpath = os.path.join(ws, "trader", "config.json")
+            cfg = json.loads(json.dumps(self._base_cfg))
+            cfg["autotrade"].pop("bar_window_seconds", None)
+            with open(cpath, "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh, indent=2)
+                fh.write("\n")
+
+            out_chk = io.StringIO()
+            with redirect_stdout(out_chk):
+                rc_chk = autotrade.main(["config", "--check", "--config", cpath])
+            self.assertEqual(rc_chk, 1)
+            self.assertIn("autotrade.bar_window_seconds", out_chk.getvalue())
+
+            with redirect_stdout(io.StringIO()):
+                rc_up = autotrade.main(["config", "--upgrade", "--config", cpath])
+            self.assertEqual(rc_up, 0)
+            with open(cpath, encoding="utf-8") as fh:
+                upgraded = json.load(fh)
+            self.assertEqual(upgraded["autotrade"]["bar_window_seconds"], 90)
+
 
 if __name__ == "__main__":
     unittest.main()

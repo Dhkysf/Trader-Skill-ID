@@ -67,6 +67,7 @@ DEFAULT_AUTOTRADE = {
     "max_consecutive_losses": 3,
     "edge_gate": dict(DEFAULT_EDGE_GATE),
     "poll_seconds": 20,
+    "bar_window_seconds": 90,
     "strategies": [],
 }
 
@@ -159,6 +160,19 @@ def _log_skip(log_path, now_utc, sname, reason, log_state, gates=None):
     last_skip[sname] = key
     last_hb[sname] = now_utc
     return _log_event(log_path, now_utc, sname, "skip", reason, gates=gates)
+
+
+def _log_late_skip(log_path, now_utc, sname, bar_start_ts, reason, log_state):
+    if log_state is None:
+        return _log_event(log_path, now_utc, sname, "skip", reason)
+    late_logged = log_state.setdefault("late_logged", set())
+    key = (sname, bar_start_ts)
+    if key in late_logged:
+        return None
+    late_logged.add(key)
+    log_state.setdefault("last_skip", {}).pop(sname, None)
+    log_state.setdefault("last_hb", {})[sname] = now_utc
+    return _log_event(log_path, now_utc, sname, "skip", reason)
 
 
 def _log_refused(log_path, now_utc, sname, day_str, trig_bar_time, side, reason, log_state, gates=None):
@@ -825,20 +839,12 @@ def run_cycle(
             raw_text, chart, doc = chart_cache[sym]
 
             if not _has_closed_bar(chart, expected_bar_start_ts):
-                if log_late:
-                    ev_skip = _log_skip(
-                        log_path, now_utc, sname,
-                        "data late: expected 5m bar %d not yet in feed" % expected_bar_start_ts,
-                        log_state,
-                    )
-                    if ev_skip:
-                        events.append(ev_skip)
-                else:
-                    events.append({
-                        "time_utc": _fmt_utc(now_utc), "time_wib": _fmt_wib(now_utc),
-                        "strategy": sname, "decision": "skip",
-                        "reason": "data late: expected 5m bar %d not yet in feed" % expected_bar_start_ts,
-                    })
+                late_reason = "data late: expected 5m bar %d not yet in feed" % expected_bar_start_ts
+                ev_skip = _log_late_skip(log_path, now_utc, sname, expected_bar_start_ts, late_reason, log_state) if log_late else None
+                events.append(ev_skip or {
+                    "time_utc": _fmt_utc(now_utc), "time_wib": _fmt_wib(now_utc),
+                    "strategy": sname, "decision": "skip", "reason": late_reason,
+                })
                 continue
 
             setup = str(strat.get("setup") or "orb").lower()
@@ -852,6 +858,15 @@ def run_cycle(
                 cfg=cfg, p=p,
                 fresh_min=fresh_min,
             )
+            pend = ev.get("_pending")
+            if pend and int(pend.get("t", -1)) == expected_bar_start_ts:
+                late_reason = "data late: %s pending" % entry.hm(pend["et"])
+                ev_skip = _log_late_skip(log_path, now_utc, sname, expected_bar_start_ts, late_reason, log_state) if log_late else None
+                events.append(ev_skip or {
+                    "time_utc": _fmt_utc(now_utc), "time_wib": _fmt_wib(now_utc),
+                    "strategy": sname, "decision": "skip", "reason": late_reason,
+                })
+                continue
             if ev.get("status") != "triggered":
                 ev_skip = _log_skip(log_path, now_utc, sname, ev.get("reason") or ev.get("status", "waiting"), log_state)
                 if ev_skip:
@@ -1046,6 +1061,7 @@ def cmd_run(a, now_fn=None, sleep_fn=None, max_iterations=None, offline_dir=None
         )
         _print_event(ev_start)
         poll_sec = max(1, int(at.get("poll_seconds") or 20))
+        bar_window_sec = max(10, int(at.get("bar_window_seconds") or 90))
         if a.once:
             now_utc = clock()
             now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
@@ -1080,7 +1096,7 @@ def cmd_run(a, now_fn=None, sleep_fn=None, max_iterations=None, offline_dir=None
                 bar_close = (now_ts // 300) * 300
                 offset = now_ts - bar_close
                 bar_start = bar_close - 300
-                if 10 <= offset <= 60 and bar_start not in acted_bars:
+                if 10 <= offset <= bar_window_sec and bar_start not in acted_bars:
                     ran_cycle = True
                     step = "cycle"
                     evs = run_cycle(
@@ -1088,7 +1104,7 @@ def cmd_run(a, now_fn=None, sleep_fn=None, max_iterations=None, offline_dir=None
                         config_path=a.config, state_path=a.state, portfolio_path=a.portfolio,
                         prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
                         blackout_path=a.blackout, work_dir=a.work_dir, offline_dir=offline_dir,
-                        log_late=(offset + poll_sec > 60),
+                        log_late=True,
                         log_state=log_state,
                     )
                     for ev in evs:

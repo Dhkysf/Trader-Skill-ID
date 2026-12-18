@@ -52,6 +52,7 @@
       "min_psr": 0.80,
       "min_avg_r": 0.0
     },
-    "poll_seconds": 20
+    "poll_seconds": 20,
+    "bar_window_seconds": 90
   }
 }
