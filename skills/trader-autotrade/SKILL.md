@@ -56,6 +56,7 @@ python .agents\skills\trader-autotrade\autotrade.py replay --offline tests\fixtu
 - **Dry-run first**: keep `"mode": "dry_run"` in `trader/config.json` for at least one week, then switch to `"mode": "demo"`. No CLI flag can override `dry_run`.
 - **Default stop**: `orb` strategies default to `or-opposite` (`buy -> or-low`, `sell -> or-high`); `range` keeps its own default.
 - **Agent permissions**: the agent may start/stop the runner, run `report`, and read `trader/state/autotrade.jsonl`; the agent may **not** edit `trader/config.json`, edit strategies, or switch `mode`.
+- **Error resilience & console**: `bridge.py` retries transient Windows file-replace races (`PermissionError`/`FileNotFoundError`) up to 10 times; `autotrade.py run` keeps going after cycle/bridge errors (backing off to 60 s after 5 errors in a row) and prints non-skip decisions, errors, and an hourly `alive` line in WIB.
 
 ## Safety rules
 

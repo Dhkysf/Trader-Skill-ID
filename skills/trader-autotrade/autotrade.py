@@ -122,6 +122,24 @@ def _log_event(log_path, now_utc, strategy, decision, reason, gates=None):
     return row
 
 
+def _fmt_console_line(row):
+    wib_t = str(row.get("time_wib") or "")[11:19] or "?"
+    return "%s WIB  %-18s  %-8s  %s" % (
+        wib_t, row.get("strategy", "?"), row.get("decision", "?"), row.get("reason", ""),
+    )
+
+
+def _should_print_event(row):
+    dec = row.get("decision")
+    if dec != "skip":
+        return True
+    return str(row.get("reason") or "").startswith("alive")
+
+
+def _print_event(row):
+    print(_fmt_console_line(row), flush=True)
+
+
 def _skip_key(reason):
     return re.sub(r"\d+", "N", str(reason))
 
@@ -347,7 +365,7 @@ def cmd_config(a):
 def check_bridge_ready(bdir, now_utc):
     try:
         scalars, positions, quotes, age = bridge.read_status(bdir, now_utc)
-    except bridge.BridgeError as e:
+    except (bridge.BridgeError, OSError) as e:
         raise AutotradeError(str(e))
     if scalars.get("terminal_trade_allowed") != "1" or scalars.get("ea_trade_allowed") != "1":
         raise AutotradeError(
@@ -770,9 +788,13 @@ def run_cycle(
     edge_cfg = at.get("edge_gate") or DEFAULT_EDGE_GATE
     strategies = [s for s in (at.get("strategies") or []) if s.get("enabled", True)]
 
-    ok_global, global_why, global_gates = check_global_gates(
-        cfg, p, at, bdir, state, now_utc, today_str, blackout_path, usdidr=usdidr
-    )
+    try:
+        ok_global, global_why, global_gates = check_global_gates(
+            cfg, p, at, bdir, state, now_utc, today_str, blackout_path, usdidr=usdidr
+        )
+    except Exception as e:
+        ev_err = _log_event(log_path, now_utc, "runner", "error", "global_gates: %s: %s" % (type(e).__name__, e))
+        return [ev_err]
 
     chart_cache = {}
     for strat in strategies:
@@ -987,7 +1009,9 @@ def run_cycle(
 
 # ---------------------------------------------------------------- CLI commands
 
-def cmd_run(a):
+def cmd_run(a, now_fn=None, sleep_fn=None, max_iterations=None, offline_dir=None):
+    clock = now_fn if now_fn is not None else _utc_now
+    sleeper = sleep_fn if sleep_fn is not None else time.sleep
     cfg, p, at = load_and_validate_config(a.config)
     missing = find_missing_autotrade_keys(cfg)
     if missing:
@@ -996,57 +1020,105 @@ def cmd_run(a):
             % (", ".join(missing), a.config)
         )
     bdir = bridge._resolve_bridge_dir(a.bridge_dir, cfg)
-    now_utc = _utc_now()
-    check_bridge_ready(bdir, now_utc)
+    now_utc = clock()
     acquire_lock(a.lock, now_utc)
     try:
-        sync_args = argparse.Namespace(
-            config=a.config, bridge_dir=bdir, now=_fmt_utc(now_utc),
-            state=a.state, portfolio=a.portfolio,
-        )
-        bridge.cmd_sync(sync_args)
-        _, positions, _, _ = check_bridge_ready(bdir, now_utc)
-        _log_event(
+        try:
+            sync_args = argparse.Namespace(
+                config=a.config, bridge_dir=bdir, now=_fmt_utc(now_utc),
+                state=a.state, portfolio=a.portfolio,
+            )
+            bridge.cmd_sync(sync_args)
+        except Exception as e:
+            _print_event(_log_event(a.log, now_utc, "runner", "error", "startup_sync: %s: %s" % (type(e).__name__, e)))
+
+        positions = []
+        try:
+            _, positions, _, _ = check_bridge_ready(bdir, now_utc)
+        except Exception as e:
+            _print_event(_log_event(a.log, now_utc, "runner", "error", "startup_bridge: %s: %s" % (type(e).__name__, e)))
+
+        ev_start = _log_event(
             a.log, now_utc, "runner", "start",
             "started mode=%s strategies=%d positions=%d" % (
                 at["mode"], len([s for s in at.get("strategies", []) if s.get("enabled", True)]), len(positions)
             ),
         )
+        _print_event(ev_start)
         poll_sec = max(1, int(at.get("poll_seconds") or 20))
         if a.once:
-            now_utc = _utc_now()
+            now_utc = clock()
             now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
             bar_start = (now_ts // 300) * 300 - 300
-            run_cycle(
-                cfg, p, at, bdir, now_utc, bar_start,
-                config_path=a.config, state_path=a.state, portfolio_path=a.portfolio,
-                prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
-                blackout_path=a.blackout, work_dir=a.work_dir,
-            )
-            return 0
-
-        acted_bars = set()
-        log_state = {}
-        while True:
-            now_utc = _utc_now()
-            now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
-            bar_close = (now_ts // 300) * 300
-            offset = now_ts - bar_close
-            bar_start = bar_close - 300
-            if 10 <= offset <= 60 and bar_start not in acted_bars:
+            try:
                 evs = run_cycle(
                     cfg, p, at, bdir, now_utc, bar_start,
                     config_path=a.config, state_path=a.state, portfolio_path=a.portfolio,
                     prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
-                    blackout_path=a.blackout, work_dir=a.work_dir,
-                    log_late=(offset + poll_sec > 60),
-                    log_state=log_state,
+                    blackout_path=a.blackout, work_dir=a.work_dir, offline_dir=offline_dir,
                 )
-                if not any(e.get("decision") == "skip" and str(e.get("reason", "")).startswith("data late:") for e in evs):
-                    acted_bars.add(bar_start)
-            time.sleep(poll_sec)
+                for ev in evs:
+                    if _should_print_event(ev):
+                        _print_event(ev)
+            except Exception as e:
+                _print_event(_log_event(a.log, now_utc, "runner", "error", "cycle: %s: %s" % (type(e).__name__, e)))
+            return 0
+
+        acted_bars = set()
+        log_state = {}
+        consec_errors = 0
+        last_console_utc = now_utc
+        iters = 0
+        while max_iterations is None or iters < max_iterations:
+            iters += 1
+            step = "clock"
+            ran_cycle = False
+            cycle_ok = True
+            try:
+                now_utc = clock()
+                now_ts = int(now_utc.replace(tzinfo=datetime.timezone.utc).timestamp())
+                bar_close = (now_ts // 300) * 300
+                offset = now_ts - bar_close
+                bar_start = bar_close - 300
+                if 10 <= offset <= 60 and bar_start not in acted_bars:
+                    ran_cycle = True
+                    step = "cycle"
+                    evs = run_cycle(
+                        cfg, p, at, bdir, now_utc, bar_start,
+                        config_path=a.config, state_path=a.state, portfolio_path=a.portfolio,
+                        prices_path=a.prices, log_path=a.log, at_state_path=a.at_state,
+                        blackout_path=a.blackout, work_dir=a.work_dir, offline_dir=offline_dir,
+                        log_late=(offset + poll_sec > 60),
+                        log_state=log_state,
+                    )
+                    for ev in evs:
+                        if _should_print_event(ev):
+                            _print_event(ev)
+                            last_console_utc = now_utc
+                    if any(e.get("decision") == "error" for e in evs):
+                        cycle_ok = False
+                    elif not any(e.get("decision") == "skip" and str(e.get("reason", "")).startswith("data late:") for e in evs):
+                        acted_bars.add(bar_start)
+                if (now_utc - last_console_utc).total_seconds() >= 3600:
+                    hb = _log_event(a.log, now_utc, "runner", "skip", "alive, no new trigger")
+                    _print_event(hb)
+                    last_console_utc = now_utc
+            except KeyboardInterrupt:
+                raise
+            except Exception as e:
+                cycle_ok = False
+                ev_err = _log_event(a.log, now_utc, "runner", "error", "%s: %s: %s" % (step, type(e).__name__, e))
+                _print_event(ev_err)
+                last_console_utc = now_utc
+            if not cycle_ok:
+                consec_errors += 1
+            elif ran_cycle:
+                consec_errors = 0
+            sleeper(60 if consec_errors >= 5 else poll_sec)
+        return 0
     except KeyboardInterrupt:
-        _log_event(a.log, _utc_now(), "runner", "stop", "stopped by KeyboardInterrupt")
+        stop_utc = clock() if now_fn is not None else _utc_now()
+        _print_event(_log_event(a.log, stop_utc, "runner", "stop", "stopped by KeyboardInterrupt"))
         return 0
     finally:
         release_lock(a.lock)

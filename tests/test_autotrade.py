@@ -1517,6 +1517,117 @@ class AutotradeRunnerTests(unittest.TestCase):
             with self.assertRaises(bridge.BridgeError):
                 bridge.install_ea(appdata=appdata, platform_name="posix")
 
+    def _run_args(self, ws, bdir, cpath, once=False):
+        return argparse.Namespace(
+            once=once, config=cpath, bridge_dir=bdir,
+            state=os.path.join(ws, "trader", "state", "broker.json"),
+            portfolio=os.path.join(ws, "trader", "portfolio.json"),
+            prices=os.path.join(ws, "trader", "prices.json"),
+            log=os.path.join(ws, "trader", "state", "autotrade.jsonl"),
+            at_state=os.path.join(ws, "trader", "state", "autotrade_state.json"),
+            lock=os.path.join(ws, "trader", "state", "autotrade.lock"),
+            blackout=os.path.join(ws, "trader", "state", "blackout.json"),
+            work_dir=os.path.join(ws, "trader", "autotrade"),
+        )
+
+    def test_run_loop_survives_startup_sync_and_global_gates_error_then_processes_next_bar(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, _ = self._seed_at_ws(ws, bdir, mode="dry_run")
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:20:15Z")
+            a = self._run_args(ws, bdir, cpath)
+
+            times = iter([
+                datetime.datetime(2026, 11, 26, 8, 15, 0),   # startup
+                datetime.datetime(2026, 11, 26, 8, 15, 15),  # iter 1: gates raises
+                datetime.datetime(2026, 11, 26, 8, 20, 15),  # iter 2: EURUSD triggers
+                datetime.datetime(2026, 11, 26, 9, 25, 0),   # iter 3: hourly alive
+            ])
+            real_gates = autotrade.check_global_gates
+            gate_calls = [0]
+
+            def flaky_gates(*args, **kwargs):
+                gate_calls[0] += 1
+                if gate_calls[0] == 1:
+                    raise RuntimeError("gates boom")
+                return real_gates(*args, **kwargs)
+
+            out = io.StringIO()
+            sleeps = []
+            with mock.patch.object(autotrade.bridge, "cmd_sync", side_effect=RuntimeError("sync boom")):
+                with mock.patch.object(autotrade, "check_global_gates", side_effect=flaky_gates):
+                    with redirect_stdout(out):
+                        rc = autotrade.cmd_run(
+                            a, now_fn=lambda: next(times), sleep_fn=sleeps.append,
+                            max_iterations=3, offline_dir=self._fx_dir,
+                        )
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(a.lock))
+            self.assertEqual(os.listdir(os.path.join(bdir, "inbox")), [])
+            self.assertEqual(sleeps, [20, 20, 20])
+            with open(a.log, encoding="utf-8") as fh:
+                rows = [json.loads(ln) for ln in fh if ln.strip()]
+            reasons = [r["reason"] for r in rows]
+            self.assertTrue(any("startup_sync: RuntimeError: sync boom" in r for r in reasons))
+            self.assertTrue(any("global_gates: RuntimeError: gates boom" in r for r in reasons))
+            self.assertTrue(any(r["decision"] == "dry_run" for r in rows))
+            self.assertTrue(any("alive, no new trigger" in r for r in reasons))
+            stdout = out.getvalue()
+            self.assertIn("WIB", stdout)
+            self.assertIn("error", stdout)
+            self.assertIn("dry_run", stdout)
+            self.assertIn("alive, no new trigger", stdout)
+
+    def test_run_loop_backoff_after_five_consecutive_errors_and_resets(self):
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, _ = self._seed_at_ws(ws, bdir, mode="dry_run")
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:20:15Z")
+            a = self._run_args(ws, bdir, cpath)
+
+            base = datetime.datetime(2026, 11, 26, 8, 20, 15)
+            times = iter([base] + [base + datetime.timedelta(minutes=5 * i) for i in range(6)])
+            real_gates = autotrade.check_global_gates
+            calls = [0]
+
+            def fail_five(*args, **kwargs):
+                calls[0] += 1
+                if calls[0] <= 5:
+                    raise RuntimeError("boom %d" % calls[0])
+                return real_gates(*args, **kwargs)
+
+            sleeps = []
+            with mock.patch.object(autotrade, "check_global_gates", side_effect=fail_five):
+                with redirect_stdout(io.StringIO()):
+                    rc = autotrade.cmd_run(
+                        a, now_fn=lambda: next(times), sleep_fn=sleeps.append,
+                        max_iterations=6, offline_dir=self._fx_dir,
+                    )
+            self.assertEqual(rc, 0)
+            self.assertEqual(sleeps[:4], [20, 20, 20, 20])
+            self.assertEqual(sleeps[4], 60)
+            self.assertEqual(sleeps[5], 20)
+
+    def test_run_loop_keyboard_interrupt_exits_zero_and_removes_lock(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            cpath, _ = self._seed_at_ws(ws, bdir, mode="dry_run")
+            ea = FakeEA(bdir)
+            ea.write_status(time_utc="2026-11-26T08:20:15Z")
+            a = self._run_args(ws, bdir, cpath)
+            now = datetime.datetime(2026, 11, 26, 8, 0, 0)
+
+            def stop_sleep(_sec):
+                raise KeyboardInterrupt()
+
+            out = io.StringIO()
+            with redirect_stdout(out):
+                rc = autotrade.cmd_run(a, now_fn=lambda: now, sleep_fn=stop_sleep, offline_dir=self._fx_dir)
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(a.lock))
+            self.assertIn("stopped by KeyboardInterrupt", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
