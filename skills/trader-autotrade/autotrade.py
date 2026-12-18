@@ -53,6 +53,7 @@ DEFAULT_AT_STATE_PATH = "trader/state/autotrade_state.json"
 DEFAULT_LOCK_PATH = "trader/state/autotrade.lock"
 DEFAULT_BLACKOUT_PATH = "trader/state/blackout.json"
 DEFAULT_WORK_DIR = "trader/autotrade"
+EXAMPLE_FX_CONFIG_PATH = os.path.join(_SKILLS, "trader-budget", "config.fx.example.json")
 SEND_TIMEOUT = 15.0
 SEND_POLL = 0.2
 
@@ -233,6 +234,114 @@ def load_and_validate_config(config_path):
         raise AutotradeError("autotrade.mode must be 'dry_run' or 'demo' (got %r); live is never allowed" % mode)
     at["mode"] = mode
     return cfg, p, at
+
+
+def _load_example_autotrade():
+    with open(EXAMPLE_FX_CONFIG_PATH, encoding="utf-8") as fh:
+        ex = json.load(fh)
+    return ex["autotrade"]
+
+
+def _load_raw_fx_config(config_path):
+    if not os.path.isfile(config_path):
+        raise AutotradeError("config not found: %s" % config_path)
+    try:
+        with open(config_path, encoding="utf-8") as fh:
+            cfg = json.load(fh)
+    except (OSError, ValueError) as e:
+        raise AutotradeError("invalid JSON in %s: %s" % (config_path, e))
+    if not isinstance(cfg, dict):
+        raise AutotradeError("config must be a JSON object: %s" % config_path)
+    p = market.from_config(cfg)
+    if not market.is_fx(p):
+        raise AutotradeError("autotrade config upgrade is forex-only (config market must be 'fx', got %r)" % p.get("id"))
+    return cfg
+
+
+def find_missing_autotrade_keys(cfg, example_at=None):
+    ex_at = example_at if example_at is not None else _load_example_autotrade()
+    at = cfg.get("autotrade")
+    if not isinstance(at, dict):
+        missing = []
+        for k, v in ex_at.items():
+            missing.append("autotrade.%s" % k)
+            if isinstance(v, dict):
+                for sk in v:
+                    missing.append("autotrade.%s.%s" % (k, sk))
+        return missing
+    missing = []
+    for k, v in ex_at.items():
+        if k not in at:
+            missing.append("autotrade.%s" % k)
+            if isinstance(v, dict):
+                for sk in v:
+                    missing.append("autotrade.%s.%s" % (k, sk))
+        elif isinstance(v, dict) and isinstance(at.get(k), dict):
+            for sk in v:
+                if sk not in at[k]:
+                    missing.append("autotrade.%s.%s" % (k, sk))
+    return missing
+
+
+def upgrade_autotrade_config(config_path, now_utc=None):
+    cfg = _load_raw_fx_config(config_path)
+    ex_at = _load_example_autotrade()
+    missing = find_missing_autotrade_keys(cfg, ex_at)
+    if not missing:
+        return {"added": [], "backup": None, "changed": False}
+
+    ts = (now_utc or _utc_now()).strftime("%Y%m%d-%H%M%S")
+    bak_path = "%s.bak-%s" % (config_path, ts)
+    with open(config_path, "rb") as src, open(bak_path, "wb") as dst:
+        dst.write(src.read())
+
+    if not isinstance(cfg.get("autotrade"), dict):
+        cfg["autotrade"] = {}
+    at = cfg["autotrade"]
+    added = []
+    for k, v in ex_at.items():
+        if k not in at:
+            val = json.loads(json.dumps(v))
+            if k == "mode":
+                val = "dry_run"
+            at[k] = val
+            added.append("autotrade.%s" % k)
+        elif isinstance(v, dict) and isinstance(at.get(k), dict):
+            for sk, sv in v.items():
+                if sk not in at[k]:
+                    at[k][sk] = json.loads(json.dumps(sv))
+                    added.append("autotrade.%s.%s" % (k, sk))
+
+    tmp_path = config_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2)
+        fh.write("\n")
+        fh.flush()
+    os.replace(tmp_path, config_path)
+    return {"added": added, "backup": bak_path, "changed": True}
+
+
+def cmd_config(a):
+    if a.check:
+        cfg = _load_raw_fx_config(a.config)
+        missing = find_missing_autotrade_keys(cfg)
+        if not missing:
+            print("Config OK: all autotrade keys present in %s" % a.config)
+            return 0
+        print("Missing autotrade keys in %s:" % a.config)
+        for k in missing:
+            print("  - %s" % k)
+        print("Run: autotrade.py config --upgrade --config %s" % a.config)
+        return 1
+    res = upgrade_autotrade_config(a.config)
+    if not res["changed"]:
+        print("Config up to date: nothing added to %s" % a.config)
+        return 0
+    print("Backup: %s" % res["backup"])
+    print("Added %d key(s) to %s:" % (len(res["added"]), a.config))
+    for k in res["added"]:
+        print("  + %s" % k)
+    return 0
 
 
 def check_bridge_ready(bdir, now_utc):
@@ -880,6 +989,12 @@ def run_cycle(
 
 def cmd_run(a):
     cfg, p, at = load_and_validate_config(a.config)
+    missing = find_missing_autotrade_keys(cfg)
+    if missing:
+        raise AutotradeError(
+            "missing autotrade config key(s): %s. Run: autotrade.py config --upgrade --config %s"
+            % (", ".join(missing), a.config)
+        )
     bdir = bridge._resolve_bridge_dir(a.bridge_dir, cfg)
     now_utc = _utc_now()
     check_bridge_ready(bdir, now_utc)
@@ -1396,6 +1511,13 @@ def main(argv=None):
     p_rpl.add_argument("--work-dir", default=None)
     p_rpl.add_argument("--simulate-fills", action="store_true", help="Simulate next-bar-open fills and SL/TP/flat exits")
     p_rpl.set_defaults(func=cmd_replay)
+
+    p_cfg = sub.add_parser("config", help="Check or upgrade autotrade keys in trader/config.json")
+    p_cfg.add_argument("--config", default=DEFAULT_CONFIG_PATH)
+    cfg_act = p_cfg.add_mutually_exclusive_group(required=True)
+    cfg_act.add_argument("--check", action="store_true", help="List missing autotrade keys")
+    cfg_act.add_argument("--upgrade", action="store_true", help="Back up config.json and add missing autotrade keys")
+    p_cfg.set_defaults(func=cmd_config)
 
     a = ap.parse_args(argv)
     try:

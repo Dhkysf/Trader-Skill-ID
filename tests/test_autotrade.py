@@ -1274,6 +1274,90 @@ class AutotradeRunnerTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("refuses", res.stderr)
 
+    def test_config_upgrade_preserves_values_lists_order_and_creates_backup(self):
+        with tempfile.TemporaryDirectory() as ws:
+            os.makedirs(os.path.join(ws, "trader"), exist_ok=True)
+            cpath = os.path.join(ws, "trader", "config.json")
+            old_cfg = {
+                "market": "fx",
+                "account_currency": "USD",
+                "budget": 1000,
+                "autotrade": {
+                    "enabled": True,
+                    "bridge_dir": "C:\\temp\\bridge",
+                    "allowed_symbols": ["EURUSD"],
+                    "symbol_map": {"EURUSD": "EURUSDm"},
+                    "max_volume": 0.01,
+                    "max_positions": 1,
+                    "daily_loss_limit": 30,
+                },
+            }
+            with open(cpath, "w", encoding="utf-8") as fh:
+                json.dump(old_cfg, fh, indent=2)
+                fh.write("\n")
+
+            out_chk = io.StringIO()
+            with redirect_stdout(out_chk):
+                rc_chk = autotrade.main(["config", "--check", "--config", cpath])
+            self.assertEqual(rc_chk, 1)
+            self.assertIn("autotrade.mode", out_chk.getvalue())
+            self.assertIn("autotrade.edge_gate", out_chk.getvalue())
+            self.assertIn("autotrade.strategies", out_chk.getvalue())
+
+            out_up1 = io.StringIO()
+            with redirect_stdout(out_up1):
+                rc_up1 = autotrade.main(["config", "--upgrade", "--config", cpath])
+            self.assertEqual(rc_up1, 0)
+            self.assertIn("autotrade.mode", out_up1.getvalue())
+
+            baks = [f for f in os.listdir(os.path.join(ws, "trader")) if f.startswith("config.json.bak-")]
+            self.assertEqual(len(baks), 1)
+            with open(cpath, encoding="utf-8") as fh:
+                upgraded = json.load(fh)
+            self.assertEqual(upgraded["autotrade"]["mode"], "dry_run")
+            self.assertEqual(upgraded["autotrade"]["max_volume"], 0.01)
+            self.assertEqual(upgraded["autotrade"]["daily_loss_limit"], 30)
+            self.assertEqual(upgraded["autotrade"]["allowed_symbols"], ["EURUSD"])
+            self.assertEqual(list(upgraded["autotrade"].keys())[:7], list(old_cfg["autotrade"].keys()))
+            self.assertIn("edge_gate", upgraded["autotrade"])
+            self.assertIn("strategies", upgraded["autotrade"])
+
+            # Second run adds nothing and creates no extra backup
+            out_up2 = io.StringIO()
+            with redirect_stdout(out_up2):
+                rc_up2 = autotrade.main(["config", "--upgrade", "--config", cpath])
+            self.assertEqual(rc_up2, 0)
+            self.assertIn("nothing added", out_up2.getvalue())
+            baks2 = [f for f in os.listdir(os.path.join(ws, "trader")) if f.startswith("config.json.bak-")]
+            self.assertEqual(len(baks2), 1)
+
+    def test_config_upgrade_refuses_non_fx_and_invalid_json_without_backup(self):
+        with tempfile.TemporaryDirectory() as ws:
+            os.makedirs(os.path.join(ws, "trader"), exist_ok=True)
+            idx_path = os.path.join(ws, "trader", "idx.json")
+            with open(idx_path, "w", encoding="utf-8") as fh:
+                json.dump({"market": "idx", "budget": 10000000}, fh)
+            with self.assertRaises(autotrade.AutotradeError):
+                autotrade.upgrade_autotrade_config(idx_path)
+            bad_path = os.path.join(ws, "trader", "bad.json")
+            with open(bad_path, "w", encoding="utf-8") as fh:
+                fh.write("{not valid json")
+            with self.assertRaises(autotrade.AutotradeError):
+                autotrade.upgrade_autotrade_config(bad_path)
+            self.assertEqual([f for f in os.listdir(os.path.join(ws, "trader")) if ".bak-" in f], [])
+
+    def test_run_refuses_when_required_autotrade_keys_missing(self):
+        with tempfile.TemporaryDirectory() as ws, tempfile.TemporaryDirectory() as bdir:
+            os.makedirs(os.path.join(ws, "trader"), exist_ok=True)
+            cpath = os.path.join(ws, "trader", "config.json")
+            with open(cpath, "w", encoding="utf-8") as fh:
+                json.dump({"market": "fx", "autotrade": {"enabled": True, "bridge_dir": bdir}}, fh)
+            err = io.StringIO()
+            with redirect_stderr(err):
+                rc = autotrade.main(["run", "--once", "--config", cpath, "--bridge-dir", bdir])
+            self.assertEqual(rc, 1)
+            self.assertIn("config --upgrade", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
